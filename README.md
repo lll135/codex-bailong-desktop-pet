@@ -2,23 +2,23 @@
 
 在桌面查看 Codex 任务状态、完成提醒、账户额度和 Token 用量，也可以让白龙陪你一起工作。支持仅卡片使用，人物动画按需下载。
 
-**[Windows 首次安装](https://github.com/lll135/codex-bailong-desktop-pet/releases/download/v1.10.0/bailong-desktop-pet-1.10.0-setup.exe)** | **[程序更新](https://github.com/lll135/codex-bailong-desktop-pet/releases/latest)** | [Linux 预览版](#linux--niri--kde) | [macOS 社区版](#macos)
+**[Windows 首次安装](https://github.com/lll135/codex-bailong-desktop-pet/releases/download/v1.11.0/bailong-desktop-pet-1.11.0-setup.exe)** | **[程序更新](https://github.com/lll135/codex-bailong-desktop-pet/releases/latest)** | [Linux 预览版](#linux--niri--kde) | [macOS 社区版](#macos)
 
-Windows 当前公开版 **v1.10.0**。在线安装器直接获取最新累计程序；已有用户可在“设置 → 维护 → 软件更新”升级，无需逐个安装旧补丁。升级保留设置、统计和已下载素材。
+Windows 当前公开版 **v1.11.0**。在线安装器直接获取最新累计程序；已有用户可在“设置 → 维护 → 软件更新”升级，无需逐个安装旧补丁。升级保留设置、统计和已下载素材。
 
 ![白龙桌宠封面](docs/media/cover.png)
 
 ## 最近更新
 
-### v1.10.0
+### v1.11.0
 
-- **Antigravity 联动**　在设置的「运行与连接」支持启用 Antigravity 监听并配置状态桥接 Hook 与额度桥接 Sidecar，卡片左上角可切换来源并打开对应应用，正常卡片同时展示 Codex 与 Antigravity 会话状态，白龙闲聊接入 Antigravity 对话。
-- **速率与明细**　主卡片与悬停窗显示 Antigravity 服务端历史生成速率，日报恢复昨日生成均速、模型均速与叠加曲线；展开卡片「最近请求」展示未缓存输入、缓存读写与输出明细、本轮多次请求合计以及上下文窗口占用进度条。
-- **额度与成本**　支持 Antigravity 多模型组切换与周额度周期对比，额度低于等于 15% 时弹出桌面提醒；按工作区路径汇总 Antigravity 项目成本并开放会话与回合下钻，计价设置合并展示两端模型单价。
-- **胶囊与状态**　修复附着或独立位置下的胶囊及极简模式无法拖动的问题，恢复有会话记录时从「未连接」误报切回待命，调整普通卡片双额度行排版避免百分比与重置图标重叠，状态图标与胶囊无障碍文本随当前来源切换。
-- **设置与连接**　设置页入口整理为「运行与连接」，增加 Antigravity 四项连接诊断摘要，开启监听后「仅在 Codex 前台时显示」与「Codex 关闭后退出桌宠」同步识别 Antigravity 桌面端。
+- **Antigravity 语言服务直连**　直接发现本地活跃的 Antigravity 语言服务，未配置或未启动 Sidecar 时也可刷新额度并在无窗口摘要时回退到模型配额；卡片标题下方与连接诊断同步显示当前账户套餐名称。
+- **审批与提问实时提醒**　后台识别 Antigravity 终端命令审批、网页打开确认、权限确认与提问等待状态，计入状态指示器和会话列表的待处理计数；确认后恢复原任务状态或切回待命，不会误发完成提醒。
+- **回合播报与上下文**　Antigravity 回合结束时后台刷新额度与本轮 Token，在完成气泡中播报本轮消耗与同周期额度变化；所选会话展示实时上下文占用及前三大分桶明细（如系统提示、工具与对话）。
+- **速率、延迟与模型费率**　历史速率与悬停窗优先使用语言服务的回答输出中位速率并显示首字节延迟，日报图表同步记录首 Token 延迟；项目成本补充 Claude Opus 4.5、Haiku 4.5 及 Gemini 3.1 Pro / Flash-Lite 公开标准单价。
+- **闲聊与界面细节**　闲聊窗口支持纯文本 Markdown 渲染并优化 Antigravity 闲聊体验；设置页标签「闲聊」调整为「台词」并优化表单顶对齐与默认重置提示，修正普通卡片额度行与重置图标间距。
 
-[查看 v1.10.0 完整更新与下载](https://github.com/lll135/codex-bailong-desktop-pet/releases/tag/v1.10.0)
+[查看 v1.11.0 完整更新与下载](https://github.com/lll135/codex-bailong-desktop-pet/releases/tag/v1.11.0)
 
 ## 主要功能
 
