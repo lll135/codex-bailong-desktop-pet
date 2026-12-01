@@ -41,7 +41,9 @@ class SessionRateBubble(DetailHint):
             self.present(title,'',anchor,screen,owner=owner,topmost=topmost,geometry=target)
             self._placement=placement
         self.scroll=max(0,min(self.scroll,self.scroll_limit()))
-        self.setAccessibleDescription('\n'.join(str(r.get('name') or r.get('session'))+' '+display(r.get('rate'))+' tok/s' for r in self.rows))
+        self.setAccessibleDescription('\n'.join(
+            str(r.get('name') or r.get('session'))+' '+display(r.get('rate'))+' tok/s'
+            + (f" 首 Token {r['ttft_ms']} ms" if r.get('ttft_ms') else '') for r in self.rows))
         self.update()
         if opening and not self.historical:self.service.request()
     def wheelEvent(self,event):
@@ -66,15 +68,19 @@ class SessionRateBubble(DetailHint):
             if y+self.row_height()<content.top() or y>content.bottom():continue
             name=str(row.get('name') or '会话 '+str(row.get('session',''))[-8:])
             if row.get('recent'):name='刚刚  '+name
-            width=max(10,self.width()-124)
+            ttft=f"{row['ttft_ms']/1000:.2g}s  " if row.get('ttft_ms') else ''
+            width=max(10,self.width()-(158 if ttft else 124))
             p.setFont(font(12));p.setPen(QColor(theme['ink']));name=QFontMetrics(p.font()).elidedText(name,Qt.TextElideMode.ElideRight,width)
             p.drawText(QRectF(11,y,width,18),Qt.AlignmentFlag.AlignVCenter,name)
-            p.setFont(font(13,True));p.drawText(QRectF(width+14,y,self.width()-width-25,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,display(row.get('rate'))+' tok/s')
+            p.setFont(font(13,True));p.drawText(QRectF(width+14,y,self.width()-width-25,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,ttft+display(row.get('rate'))+' tok/s')
         p.restore()
         y=self.height()-29
         p.setPen(QColor(theme['border']));p.drawLine(10,y,self.width()-10,y)
         if self.historical:
-            p.setFont(font(11));p.setPen(QColor(theme['muted']));p.drawText(11,y+18,'按服务端生成耗时统计')
+            caption='按服务端生成耗时统计'
+            if any(row.get('metric')=='response_output' for row in self.rows):
+                caption='语言服务样本按回答输出中位速率统计'
+            p.setFont(font(11));p.setPen(QColor(theme['muted']));p.drawText(11,y+18,caption)
         else:
             value=self.service.value;ink,dot=service_colors(theme,value['tone'])
             p.setFont(font(11));p.setPen(QColor(theme['muted']));p.drawText(11,y+18,'服务')

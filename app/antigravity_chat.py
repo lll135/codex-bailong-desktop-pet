@@ -117,6 +117,7 @@ def wait_reply(profile, chat, operation, previous, text, after, cancel, timeout=
         if not receipt:raise ChatFailure(STATE_ERRORS['uncertain'])
     else:receipt=None
     deadline=time.monotonic()+timeout
+    idle_ready=0;settled_at=None
     while not cancel.is_set() and time.monotonic()<deadline:
         if not receipt or receipt.get('state')=='starting':
             receipt=request(profile,dict(fields,action='chat-poll'),timeout=1.2)
@@ -136,22 +137,38 @@ def wait_reply(profile, chat, operation, previous, text, after, cancel, timeout=
             raise ChatFailure(STATE_ERRORS['uncertain']) from None
         profile=Path(profile)
         marker=workspace(profile)/'.agents'/'receipts'/(sid+'.json')
+        transcript=profile/'.gemini'/'antigravity'/'brain'/sid/'.system_generated'/'logs'/'transcript.jsonl'
         ack=object_file(marker)
+        ready_at=None;reply=None
         if type(ack.get('at')) in (int,float) and ack['at']>=started:
             outcome=stop_outcome(ack.get('reason',ack.get('result')),ack.get('failed',False))
             if outcome=='canceled':raise ChatEnded('Antigravity 已取消本轮回复。可以继续对话。')
             if outcome=='error':raise ChatEnded('Antigravity 本轮异常结束。可以继续对话。')
             if outcome!='complete':
                 raise ChatFailure('Antigravity 这次回复已中断。')
-            transcript=profile/'.gemini'/'antigravity'/'brain'/sid/'.system_generated'/'logs'/'transcript.jsonl'
+            ready_at=ack['at']
             reply=transcript_reply(transcript,started,after,operation)
-            if reply:
-                if not reply['truncated']:return reply
-                source=profile/'.gemini'/'antigravity'/'conversations'/(sid+'.db')
-                original=full_reply(source,reply['index'],reply['text'])
-                if original:return dict(reply,text=original,truncated=False)
-                if time.time()*1000-ack['at']>2400:
-                    raise ChatFailure('Antigravity 的本地记录截断了这条回复，请在桌面 App 查看完整内容。')
+        else:
+            candidate=transcript_reply(transcript,started,after,operation)
+            if candidate:
+                info=conversation_overview(profile,[PREFIX+sid]).get(PREFIX+sid,{})
+                if info.get('status')=='CASCADE_RUN_STATUS_IDLE' and info.get('background')==0:
+                    idle_ready+=1
+                    if idle_ready>=2:
+                        if settled_at is None:settled_at=time.time()*1000
+                        ready_at=settled_at
+                        reply=candidate
+                else:
+                    idle_ready=0;settled_at=None
+            else:
+                idle_ready=0;settled_at=None
+        if ready_at is not None and reply:
+            if not reply['truncated']:return reply
+            source=profile/'.gemini'/'antigravity'/'conversations'/(sid+'.db')
+            original=full_reply(source,reply['index'],reply['text'])
+            if original:return dict(reply,text=original,truncated=False)
+            if time.time()*1000-ready_at>2400:
+                raise ChatFailure('Antigravity 的本地记录截断了这条回复，请在桌面 App 查看完整内容。')
         cancel.wait(.5)
     if not cancel.is_set():raise ChatFailure('等待 Antigravity 回复超时，可以重新获取这条回复。')
     return None

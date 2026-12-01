@@ -255,13 +255,21 @@ class ActivityThread(QThread):
         if not self.stop.is_set():self.event.emit(dict(kind='codex_presence',open=value))
         if self.watch_antigravity and not self.stop.is_set():
             from antigravity import conversation_overview,desktop_open
-            self.event.emit(dict(kind='antigravity_presence',open=desktop_open()))
+            from antigravity_ls import discover_live_hub,fetch_live_waiting_projects
+            profile=Path.home()
+            app_open=desktop_open()
+            hub=discover_live_hub(profile)
+            self.event.emit(dict(kind='antigravity_presence',open=True if hub else app_open))
             with self.context_lock:sessions,turns=self.antigravity_sessions,self.antigravity_turns
-            overview=conversation_overview(Path.home(),sessions)
+            overview=conversation_overview(profile,sessions)
             if overview and not self.stop.is_set():
                 names={sid:entry['title'] for sid,entry in overview.items() if entry['title']}
                 if names:self.event.emit(dict(kind='conversation_names',names=names))
                 if turns:self.event.emit(dict(kind='antigravity_native',turns=turns,overview=overview))
+            waiting=fetch_live_waiting_projects(profile) if app_open or hub else {}
+            if hub is None and waiting is None:waiting={}
+            if waiting is not None and self.watch_antigravity and not self.stop.is_set():
+                self.event.emit(dict(kind='antigravity_waiting',waiting=waiting))
     def read_tokens(self):
         run,_=self.token_runs.reserve()
         self.event.emit({'kind':'token_busy','busy':True,'run_id':run})
@@ -511,12 +519,13 @@ class EnhancedPet(Pet):
         self.collect_settings()
         save_json(CONFIG,self.settings)
 
-    def say(self,text,ms=4000):
+    def say(self,text,ms=4000,*,speech=None):
         if not self.enhanced_ready:
             return super().say(text,ms)
         self.bubble_timer.stop()
         self.status_hold=time.monotonic()+max(2,ms/1000 if ms else 3)
-        self.bubble.message(text,speech=0<getattr(self,'message_priority',0)<10)
+        if speech is None:speech=0<getattr(self,'message_priority',0)<10
+        self.bubble.message(text,speech=speech)
         self.position_bubble()
 
     def dismiss_bubble(self):

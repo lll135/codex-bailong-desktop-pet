@@ -1,4 +1,4 @@
-"""Normalize an Antigravity desktop Sidecar's local quota snapshot."""
+"""Normalize an Antigravity desktop quota snapshot."""
 from datetime import datetime
 import json
 import math
@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 
 
-WINDOW_NAMES = {'5h': '5小时', 'weekly': '一周'}
+WINDOW_NAMES = {'5h': '5小时', 'weekly': '一周', 'other': '当前窗口'}
 
 
 def snapshot_path(profile):

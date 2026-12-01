@@ -175,5 +175,113 @@ class LargeChatUiTests(unittest.TestCase):
         self.assertEqual(self.chat.input.toPlainText(),'\n');self.assertEqual(events,[])
         QTest.keyClick(self.chat.input,Qt.Key.Key_Return);self.assertEqual(events,['send'])
 
+    def test_markdown_blocks_links_tables_and_raw_copy(self):
+        from PySide6.QtCore import QPointF,QUrl
+        from PySide6.QtGui import QMouseEvent,QTextTable
+        raw=(
+            '## 标题\n\n'
+            '包含 **加粗** *斜体* ~~删除~~ `code_1` 与 [官网](https://example.com/docs)\n\n'
+            '> 引用段落\n\n'
+            '- 列表项\n'
+            '- [x] 已完成\n\n'
+            '---\n\n'
+            '```python\nprint(1)\n```\n\n'
+            '| 名称 | 状态 |\n| :--- | ---: |\n| A | **OK** |'
+        )
+        self.chat.session['messages']=[dict(role='user',content='**用户原样**'),dict(role='assistant',content=raw)]
+        self.chat.render();APP.processEvents()
+        tr=self.chat.transcript
+        doc=tr.document()
+        # User text remains literal **用户原样**
+        self.assertEqual(doc.findBlockByNumber(0).text(),'**用户原样**')
+        # Markdown elements recorded
+        self.assertEqual(len(tr._meta['code_ranges']),1)
+        self.assertEqual(len(tr._meta['quote_ranges']),1)
+        self.assertEqual(len(tr._meta['hr_positions']),1)
+        # Inspect inline formatting, link href, code font, and QTextTable
+        found_bold=found_italic=found_strike=found_code=found_link=found_table=False
+        blk=doc.begin()
+        while blk.isValid():
+            cur=QTextCursor(blk)
+            if isinstance(cur.currentTable(),QTextTable):found_table=True
+            it=blk.begin()
+            while not it.atEnd():
+                frag=it.fragment();cf=frag.charFormat();t=frag.text()
+                if t=='加粗' and cf.fontWeight()>500:found_bold=True
+                if t=='斜体' and cf.fontItalic():found_italic=True
+                if t=='删除' and cf.fontStrikeOut():found_strike=True
+                if t=='code_1' and 'Consolas' in cf.font().families():found_code=True
+                if t=='官网' and cf.anchorHref()=='https://example.com/docs':found_link=True
+                it+=1
+            blk=blk.next()
+        self.assertTrue(all((found_bold,found_italic,found_strike,found_code,found_link,found_table)))
+        # Copy copies raw Markdown verbatim
+        with patch('PySide6.QtWidgets.QApplication.clipboard') as clipboard:
+            tr.copy_button.click();clipboard.return_value.setText.assert_called_once_with(raw)
+        # Theme recolor preserves bold/code/anchorHref while updating colors
+        activate('cyber',{});tr.refresh_theme_colors()
+        link_frag=None;blk=doc.begin()
+        while blk.isValid():
+            it=blk.begin()
+            while not it.atEnd():
+                if it.fragment().text()=='官网':link_frag=it.fragment()
+                it+=1
+            blk=blk.next()
+        self.assertIsNotNone(link_frag)
+        self.assertEqual(link_frag.charFormat().anchorHref(),'https://example.com/docs')
+        self.assertEqual(link_frag.charFormat().foreground().color().name(),color('#75618d'))
+        # Link click opens safe URL, drag selection does not
+        c=QTextCursor(doc);pos=link_frag.position()+1;c.setPosition(pos)
+        pt=QPointF(tr.cursorRect(c).center())
+        with patch('chat_window.QDesktopServices.openUrl') as open_url:
+            tr.mousePressEvent(QMouseEvent(QMouseEvent.Type.MouseButtonPress,pt,pt,Qt.MouseButton.LeftButton,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier))
+            tr.mouseReleaseEvent(QMouseEvent(QMouseEvent.Type.MouseButtonRelease,pt,pt,Qt.MouseButton.LeftButton,Qt.MouseButton.NoButton,Qt.KeyboardModifier.NoModifier))
+            open_url.assert_called_once_with(QUrl('https://example.com/docs'))
+            # Simulated selection blocks link click
+            sel=QTextCursor(doc);sel.setPosition(link_frag.position());sel.setPosition(link_frag.position()+2,QTextCursor.MoveMode.KeepAnchor);tr.setTextCursor(sel)
+            tr.mousePressEvent(QMouseEvent(QMouseEvent.Type.MouseButtonPress,pt,pt,Qt.MouseButton.LeftButton,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier))
+            tr.mouseReleaseEvent(QMouseEvent(QMouseEvent.Type.MouseButtonRelease,pt,pt,Qt.MouseButton.LeftButton,Qt.MouseButton.NoButton,Qt.KeyboardModifier.NoModifier))
+            self.assertEqual(open_url.call_count,1)
+        # Actions fit below trailing table
+        self.assertTrue(tr.actions.isVisible())
+        self.assertGreater(tr.actions.y(),0)
+
+    def test_streaming_finishes_into_markdown_render(self):
+        from unittest.mock import Mock
+        stream=Mock()
+        self.chat.session['messages']=[dict(role='user',content='hello')]
+        self.chat.stream=stream;self.chat.busy=True;self.chat.partial=''
+        self.chat.render();APP.processEvents()
+        with patch.object(self.chat.transcript,'render_messages',wraps=self.chat.transcript.render_messages) as full_render:
+            self.chat.on_delta(stream,'**hi**')
+            self.chat.flush_stream()
+            full_render.assert_not_called()
+        self.assertIn('**hi**',self.chat.transcript.toPlainText())
+        self.chat.on_done(stream,'**hi**');APP.processEvents()
+        self.assertNotIn('**',self.chat.transcript.toPlainText())
+        self.assertEqual(self.chat.transcript.document().lastBlock().text(),'hi')
+
+    def test_pending_antigravity_user_message_keeps_retry_visible_inside_viewport(self):
+        self.host.resize(334,460);APP.processEvents()
+        self.chat.session.update(
+            service='antigravity',
+            antigravity_chat='c1',
+            antigravity_pending='op2',
+            antigravity_previous='op1',
+            antigravity_not_sent=True,
+            messages=[
+                dict(role='assistant',content='- **内存**: `1.8Gi`\n- **磁盘**:\n  - `/`: `4.2G`\n  - `/boot`: `75M`\n- **服务**:\n  - `a`\n  - `b`\n  - `c`\n  - `d`\n\n需要查看日志吗？'),
+                dict(role='user',content='我在想这个树莓派挂在那里能干些啥'),
+            ],
+        )
+        self.chat.render();APP.processEvents()
+        tr=self.chat.transcript
+        bar=tr.verticalScrollBar();bar.setValue(bar.maximum());APP.processEvents()
+        self.assertTrue(tr.actions.isVisible())
+        self.assertTrue(tr.retry_button.isVisible())
+        self.assertFalse(tr.copy_button.isVisible())
+        self.assertTrue(tr.viewport().rect().contains(tr.actions.geometry()),(tr.viewport().rect(),tr.actions.geometry()))
+        self.assertIn('尚未发出',self.chat.status.text())
+
 
 if __name__=='__main__':unittest.main()

@@ -62,7 +62,12 @@ class DesktopPet(EnhancedPet):
         self.pending_completion=None;self.settings_dialog=None;self.chat_window=None
         self.reactions=StatusReactions(time.monotonic());self.last_reaction=None
         self.antigravity_bridge=None;self._assistant_presence={};self._monitor_assistants=monitor
+        self._antigravity_waiting={}
         self.antigravity_data=None;self._antigravity_data_refreshing=False;self._antigravity_refresh_targets=set()
+        self._antigravity_turn_baselines={}
+        self._antigravity_pending_costs={}
+        self._antigravity_cost_batch={}
+        self._antigravity_selection_refresh=False
         self.antigravity_low_notified=set();self._antigravity_project_range=None
         self.character_dir=STATE_DIR/'characters';self.character_dir.mkdir(exist_ok=True)
         self.created_at=time.monotonic();self.decode_error=None
@@ -104,6 +109,7 @@ class DesktopPet(EnhancedPet):
         self.bubble.antigravityRequested.connect(self.open_antigravity)
         self.bubble.sourceRequested.connect(lambda source:self.set_option('card_source',source))
         self.bubble.quotaGroupRequested.connect(lambda group:self.set_option('antigravity_quota_group',group))
+        self.bubble.antigravitySessionChanged.connect(self.refresh_selected_antigravity_session)
         self.bubble.conversationRequested.connect(self.open_conversation)
         self.bubble.optionRequested.connect(self.set_option)
         self.bubble.modeChanged.connect(self.save_bubble_mode)
@@ -451,7 +457,7 @@ class DesktopPet(EnhancedPet):
         pool=self.manifest.get('clickAnimations') or [v for v in self.variants if v['id'] in ('01','08','09','10','11','17','20','26') ] or self.variants or self.idles
         self.choose(random.choice(pool),interactive=True)
 
-    def say(self,text,ms=4000):
+    def say(self,text,ms=4000,*,speech=None):
         if self.enhanced_ready:
             now=time.monotonic();priority=self._priority or 3
             if priority<=1 and not self.settings.get('self_talk',True):return
@@ -460,7 +466,8 @@ class DesktopPet(EnhancedPet):
             if priority<=1 and not getattr(self,'_allow_talk_busy',False) and self.bubble.status_indicator.is_busy():return
             self.message_priority=priority
             self._speech_source=('action' if self._interactive_action or self._manual_action else 'automatic_action') if getattr(self,'_action_line_speaking',False) else 'automatic' if priority<=1 else 'system'
-        super().say(text,ms)
+        if speech is None:super().say(text,ms)
+        else:super().say(text,ms,speech=speech)
 
     def say_action_line(self,item):
         # User-requested responses may speak during work; only unsolicited
@@ -741,9 +748,17 @@ class DesktopPet(EnhancedPet):
                 now=time.monotonic()
                 for sid,status in self.antigravity_bridge.tasks.active.items():
                     self.reactions.confirm(sid,status['turn'],True,now)
+            if presence is False:
+                self._antigravity_turn_baselines.clear();self._antigravity_pending_costs.clear()
+                self._antigravity_cost_batch.clear()
+                self.update_antigravity_waiting({})
             self._assistant_presence[SOURCE]=presence;self.update_assistant_presence();self.observe_combined_status()
             if self.settings_dialog and hasattr(self.settings_dialog,'refresh_antigravity_health'):
                 self.settings_dialog.refresh_antigravity_health()
+            return
+        if event.get('kind')=='antigravity_waiting':
+            if self.bubble.antigravity_enabled and self._assistant_presence.get(SOURCE) is not False:
+                self.update_antigravity_waiting(event['waiting'])
             return
         if event.get('kind')=='antigravity_native':
             if self.bubble.antigravity_enabled and self.antigravity_bridge:
@@ -752,6 +767,11 @@ class DesktopPet(EnhancedPet):
             return
         if provider==SOURCE and event.get('kind') in ('status','complete'):
             if not self.bubble.antigravity_enabled:return
+            sid=event['session']
+            if event['kind']=='complete' or event.get('state') in ('idle','interrupted'):
+                self._antigravity_waiting.pop(sid,None)
+            elif sid in self._antigravity_waiting:
+                event=dict(event,**self._antigravity_waiting[sid])
             name=self.bubble.roster.names.get(event['session'])
             if name:event=dict(event,title=name)
             self.bubble.antigravity_status_text=event.get('display','') if event.get('state') in ('idle','interrupted') else ''
@@ -764,6 +784,7 @@ class DesktopPet(EnhancedPet):
             roster=self.bubble.roster
             for sid in excluded:
                 roster.items.pop(sid,None);roster.names.pop(sid,None)
+                getattr(self,'_antigravity_turn_baselines',{}).pop(sid,None);getattr(self,'_antigravity_pending_costs',{}).pop(sid,None)
             for entries in (self.reactions.sessions,self.reactions.leases,self.reactions.openings):
                 for key in list(entries):
                     if session_id(key[0] if isinstance(key,tuple) else key) in excluded:entries.pop(key,None)
@@ -785,6 +806,8 @@ class DesktopPet(EnhancedPet):
             if self.bubble.status_indicator.acknowledge_seen(event.get('seen',[])):self.bubble.refresh_status()
             return
         if event.get('kind')=='complete' and not self.bubble.status_indicator.notify_complete(event):return
+        if provider==SOURCE and event.get('kind')=='status':
+            self.track_antigravity_turn(event)
         if event.get('kind') in ('status','complete'):
             self.bubble.roster.observe(event)
         if event.get('kind') in ('status','complete'):self.bubble.task_updated(event)
@@ -793,14 +816,22 @@ class DesktopPet(EnhancedPet):
         if event.get('kind')=='complete':
             label='Antigravity' if provider==SOURCE else 'Codex'
             title=clean_text(event.get('title',label+' 任务'),70)
+            speech=label+' 任务完成啦！\n'+title
             self._priority=10
-            try:self.say(label+' 任务完成啦！\n'+title,14000)
+            try:
+                if provider==SOURCE:self.say(speech,14000,speech=True)
+                else:self.say(speech,14000)
             finally:self._priority=0
             self.notify(label+' 任务已完成',title)
             if provider=='codex':self._completion_quota_refresh.request()
             self.complete_animation(event)
             if provider==SOURCE:
-                self.observe_combined_status();self.refresh_visible_antigravity()
+                baseline=self._antigravity_turn_baselines.pop(event['session'],None)
+                now=time.time()
+                self._antigravity_pending_costs[event['session']]=dict(
+                    baseline=baseline, completed=now, title=title, speech=speech, hold=self.status_hold)
+                self.observe_combined_status()
+                self.request_antigravity_data()
         else:
             if event.get('kind')=='status':
                 self.reactions.observe(event,time.monotonic())
@@ -826,17 +857,110 @@ class DesktopPet(EnhancedPet):
         if self.antigravity_bridge is not None:return bool(self.antigravity_bridge.server.isListening())
         return not self._monitor_assistants and self._assistant_presence.get('antigravity') is not False
 
+    def update_antigravity_waiting(self,waiting):
+        previous=self._antigravity_waiting
+        self._antigravity_waiting=waiting.copy()
+        active=self.antigravity_bridge.tasks.active if self.antigravity_bridge else {}
+        changed=False
+        for sid,value in waiting.items():
+            if all(value.get(key)==previous.get(sid,{}).get(key)
+                   for key in ('waiting_reason','display','title','step_index')):
+                continue
+            task=active.get(sid,{})
+            event=dict(value,kind='status',turn=task.get('turn',''))
+            self.track_antigravity_turn(event)
+            self.bubble.roster.observe(event);self.bubble.task_updated(event)
+            self.reactions.observe(event,time.monotonic())
+            changed=True
+        for sid in previous.keys()-waiting.keys():
+            task=active.get(sid) if self.bubble.antigravity_enabled else None
+            event=dict(task,turn_started=False) if task else dict(kind='status',session=sid,state='idle')
+            if task is None:self._antigravity_turn_baselines.pop(sid,None)
+            self.bubble.roster.observe(event);self.bubble.task_updated(event)
+            self.reactions.observe(event,time.monotonic())
+            changed=True
+        if changed:
+            if self.reactions.completion is None:self.pending_completion=None
+            self.observe_combined_status()
+            self.bubble.refresh_status()
+            self.quiet_background_speech()
+
     def observe_combined_status(self,event=None):
         if not self.bubble.antigravity_enabled:return
-        active=len(self.antigravity_bridge.tasks.active) if self.antigravity_bridge else 0
+        tasks=self.antigravity_bridge.tasks.active if self.antigravity_bridge else {}
+        waiting=self._antigravity_waiting
+        active=len(tasks.keys() | waiting.keys())
         base=self.last_activity
         if not active and event is not None and event.get('session','').startswith('antigravity:') and not base.get('active'):
             base=event
         state='working' if active else base.get('state','idle')
+        if waiting and not base.get('active'):state='waiting'
         if state=='offline' and self.antigravity_listener_ready():state='idle'
         merged=dict(event or {},state=state,
-                    active=active+base.get('active',0),waiting=base.get('waiting',0))
+                    active=active+base.get('active',0),waiting=len(waiting)+base.get('waiting',0))
         self.bubble.status_indicator.observe(merged)
+
+    def track_antigravity_turn(self,event):
+        sid=event['session'];state=event.get('state')
+        if state in ('idle','interrupted','offline','canceled','cancelled'):
+            self._antigravity_turn_baselines.pop(sid,None)
+            self._antigravity_pending_costs.pop(sid,None)
+        elif event.get('turn_started') or state in ('thinking','working','responding','waiting'):
+            turn=event.get('turn')
+            baseline=self._antigravity_turn_baselines.get(sid)
+            if event.get('turn_started') or baseline is None or (turn and baseline['turn'] and turn!=baseline['turn']):
+                self._antigravity_pending_costs.pop(sid,None)
+                prior=((self.bubble.antigravity_snapshot or {}).get('session_turns') or {}).get(sid) or {}
+                now=time.time()
+                quota=self.bubble.antigravity_quota
+                if quota and now-quota['observed']>120:quota=None
+                self._antigravity_turn_baselines[sid]=dict(
+                    quota=quota, started=now,
+                    turn=turn, turn_step=prior.get('turn_step'))
+            elif turn and not baseline['turn']:
+                baseline['turn']=turn
+
+    def finish_antigravity_turn_costs(self,snapshot,quota):
+        from antigravity import turn_quota_changes
+        from token_calendar import compact_tokens
+        for sid,entry in self._antigravity_cost_batch.items():
+            if self._antigravity_pending_costs.get(sid) is not entry:
+                continue
+            self._antigravity_pending_costs.pop(sid)
+            if time.monotonic()>=entry['hold'] or self.status_hold!=entry['hold']:
+                continue
+            if self.bubble._speech_text!=clean_text(entry['speech'],180):
+                continue
+            baseline=entry['baseline'] or {}
+            old_quota=baseline.get('quota')
+            completed=entry['completed']
+            fresh=bool(quota and quota['observed']>=completed-.001)
+            changes=turn_quota_changes(old_quota,quota) if fresh else None
+            if changes is not None:entry['changes']=changes
+            turn=(snapshot.get('session_turns') or {}).get(sid) or {}
+            requests=(snapshot.get('session_requests') or {}).get(sid) or ()
+            total=turn.get('total')
+            step=turn.get('turn_step')
+            if (not requests or (requests[0].get('stamp') or 0)<baseline.get('started',completed)-2
+                    or (step is not None and step==baseline.get('turn_step'))):
+                total=None
+            retry_quota=old_quota and changes is None
+            retry=not entry.get('retry_at') and (total is None or retry_quota)
+            if type(total) is int and total>=0:entry['tokens']=f'本轮 {compact_tokens(total)} Token'
+            parts=([entry['tokens']] if 'tokens' in entry else [])+entry.get('changes',[])
+            if parts:
+                speech='Antigravity 完成  '+'  '.join(parts)+'\n'+entry['title']
+                if speech!=entry['speech']:
+                    self._priority=10
+                    try:self.say(speech,max(2000,int((entry['hold']-time.monotonic())*1000)),speech=True)
+                    finally:self._priority=0
+                    entry.update(speech=speech,hold=self.status_hold)
+            if retry:
+                delay=8100 if retry_quota else 1000
+                entry['retry_at']=time.monotonic()+delay/1000
+                self._antigravity_pending_costs[sid]=entry
+                QTimer.singleShot(delay,self,self.request_antigravity_data)
+        self._antigravity_cost_batch.clear()
 
     def configure_assistant_source(self):
         enabled=sys.platform=='win32' and self.settings.get('antigravity_enabled',False)
@@ -856,7 +980,11 @@ class DesktopPet(EnhancedPet):
                 self.bubble.roster.observe(event);self.reactions.observe(event,time.monotonic())
             self.antigravity_bridge.close()
         if enabled:self.observe_combined_status()
-        else:self.bubble.status_indicator.observe(self.last_activity)
+        else:
+            self._antigravity_turn_baselines.clear();self._antigravity_pending_costs.clear()
+            self._antigravity_cost_batch.clear()
+            self.update_antigravity_waiting({})
+            self.bubble.status_indicator.observe(self.last_activity)
         self.update_assistant_presence()
         self._refresh_tray_icon()
         if self.bubble.card_source=='antigravity' and self._monitor_assistants:
@@ -867,6 +995,12 @@ class DesktopPet(EnhancedPet):
     def refresh_visible_antigravity(self):
         if self.bubble.card_source=='antigravity' and self.bubble.isVisible():
             self.request_antigravity_data()
+
+    def refresh_selected_antigravity_session(self):
+        if self._antigravity_data_refreshing:
+            self._antigravity_selection_refresh=True
+        else:
+            self.refresh_visible_antigravity()
 
     def set_antigravity_project_range(self,bounds,*,refresh=True):
         if self._antigravity_project_range==bounds:return
@@ -880,7 +1014,13 @@ class DesktopPet(EnhancedPet):
             self.request_antigravity_data()
 
     def request_antigravity_data(self,target=None):
-        if self.closing or self.bubble.card_source!='antigravity':return
+        if self.closing or getattr(self,'_antigravity_data_exit_pending',False):return
+        now=time.monotonic()
+        for sid,entry in tuple(self._antigravity_pending_costs.items()):
+            if now>=entry['hold']:self._antigravity_pending_costs.pop(sid)
+        batch={sid:entry for sid,entry in self._antigravity_pending_costs.items()
+               if entry.get('retry_at',0)<=now}
+        if self.bubble.card_source!='antigravity' and not batch:return
         if target:
             self._antigravity_refresh_targets.add(target)
             if target=='bubble':
@@ -896,7 +1036,9 @@ class DesktopPet(EnhancedPet):
             active=self.antigravity_bridge.tasks.active.keys() if self.antigravity_bridge else ()
             unread=[sid for sid,_ in reversed(self.bubble.status_indicator.unread) if source_of(sid)==SOURCE]
             selected=getattr(self.bubble,'antigravity_selected_session','')
-            sessions=[sid for sid in (*active,*unread,selected) if sid and source_of(sid)==SOURCE]
+            sessions=[sid for sid in (*batch,selected,*active,*unread) if sid and source_of(sid)==SOURCE]
+            self._antigravity_cost_batch=batch
+            self.antigravity_data.quota_after=max((entry['completed']-.001 for entry in batch.values()),default=0)
             self.antigravity_data.priority_sessions=tuple(dict.fromkeys(sessions))
             self.antigravity_data.quota_group=self.bubble.antigravity_quota_group
             self.antigravity_data.project_range=self._antigravity_project_range
@@ -918,12 +1060,21 @@ class DesktopPet(EnhancedPet):
                         self.notify('Antigravity 额度提醒',f"{group} {window.get('name','')}额度仅剩 {value:g}%")
         if snapshot is not None:
             if not snapshot.get('report') and self.bubble.antigravity_snapshot:
-                snapshot=dict(self.bubble.antigravity_snapshot,partial=True,refresh_failed=True,unavailable=True)
+                snapshot=dict(self.bubble.antigravity_snapshot,partial=True,refresh_failed=True,unavailable=True,
+                              user_status=snapshot.get('user_status'))
             self.bubble.antigravity_snapshot=snapshot
             titles=snapshot.get('session_titles')
             if isinstance(titles,dict) and titles:
                 self.bubble.roster.update_names(titles)
         if self.closing or getattr(self,'_antigravity_data_exit_pending',False):return
+        if self._antigravity_cost_batch:
+            self.finish_antigravity_turn_costs(self.antigravity_data.snapshot or {},quota)
+        now=time.monotonic()
+        if any(entry.get('retry_at',0)<=now<entry['hold'] for entry in self._antigravity_pending_costs.values()):
+            QTimer.singleShot(0,self,self.request_antigravity_data)
+        if self._antigravity_selection_refresh:
+            self._antigravity_selection_refresh=False
+            QTimer.singleShot(0,self,self.refresh_visible_antigravity)
         if self.settings_dialog and hasattr(self.settings_dialog,'refresh_antigravity_health'):
             self.settings_dialog.refresh_antigravity_health()
         if snapshot and snapshot.get('pending') and self.bubble.card_source=='antigravity':
@@ -1846,6 +1997,8 @@ class DesktopPet(EnhancedPet):
         if self.settings_dialog and self.settings_dialog.isVisible():self.connectionHealthChanged.emit(value['connection_health'])
         atomic_json(path,value)
     def closeEvent(self,event):
+        self._antigravity_turn_baselines.clear();self._antigravity_pending_costs.clear()
+        self._antigravity_cost_batch.clear()
         if getattr(self,'_cleanup_job',None):
             self._cleanup_exit_pending=True;event.ignore();return
         if self.antigravity_data and callable(getattr(self.antigravity_data,'isRunning',None)) and self.antigravity_data.isRunning():

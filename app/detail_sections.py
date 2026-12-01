@@ -139,7 +139,7 @@ class RecentRequestCard(QWidget):
             tlay.addWidget(parts_lbl)
             layout.addWidget(turn_box)
 
-        ctx=request.get('context') if isinstance(request,dict) else None
+        ctx=current.get('context') or (request.get('context') if isinstance(request,dict) else None)
         ctx_box=QWidget();ctx_box.setObjectName('antigravity_context_usage')
         clay=QVBoxLayout(ctx_box);clay.setContentsMargins(0,2,0,0);clay.setSpacing(3)
         crow=QHBoxLayout();crow.setContentsMargins(0,0,0,0);crow.setSpacing(6)
@@ -154,6 +154,19 @@ class RecentRequestCard(QWidget):
         cval.setObjectName('context_usage_value');cval.setAlignment(Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
         crow.addWidget(cval);clay.addLayout(crow)
         clay.addWidget(ContextUsageBar(pct))
+        breakdown=current.get('token_breakdown') or {}
+        total=breakdown.get('total_tokens',0)
+        groups=sorted(breakdown.get('groups',()),key=lambda group:group['tokens'],reverse=True)
+        parts=[]
+        for group in groups[:3]:
+            name=clean_text(group['name'] or group['type'],18)
+            if name:
+                parts.append(f"{name} {_format_token_part(group['tokens'])}")
+        if parts:
+            label=detail_label('  '.join(parts),10,True)
+            label.setObjectName('context_token_breakdown')
+            if total>0:label.setAccessibleDescription(f'上下文明细，共 {total:,} Token')
+            clay.addWidget(label)
         layout.addWidget(ctx_box)
 
 

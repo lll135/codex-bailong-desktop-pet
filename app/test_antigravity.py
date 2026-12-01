@@ -196,6 +196,94 @@ class StatusRecoveryTests(unittest.TestCase):
             for mod in ('enhanced','desktop') for key in ('CONFIG','STATE_DIR')
         ]
 
+    def test_turn_summary_refreshes_hidden_antigravity_from_codex_and_clears_canceled_turns(self):
+        import time
+        from types import SimpleNamespace
+        from PySide6.QtCore import QEvent
+        from desktop import DesktopPet
+        app = _qt_app()
+        _, patches = self._isolated_state_patches('agy-completion-cost')
+        for fixture in patches:
+            fixture.start()
+            self.addCleanup(fixture.stop)
+        pet = DesktopPet(monitor=False)
+        self.addCleanup(lambda: (pet.close(), app.processEvents(),
+                                 app.sendPostedEvents(None, QEvent.Type.DeferredDelete), app.processEvents()))
+        pet.apply_settings(dict(antigravity_enabled=True, card_source='codex'), save=False)
+        pet.bubble.enabled = False
+        pet.bubble.hide()
+        sid = PREFIX+CONVERSATION
+        tasks = Tasks()
+        now = time.time()
+        reset = now+600
+        def quota(stamp, short, week, weekly_reset):
+            return {'observed': stamp, 'pools': {
+                'Claude': [{'name': '5小时', 'remaining': short, 'resetsAt': reset},
+                           {'name': '一周', 'remaining': week, 'resetsAt': weekly_reset}],
+                'Gemini': [{'name': '5小时', 'remaining': 90, 'resetsAt': reset}],
+            }}
+        old = quota(now-10, 70, 85, reset)
+        pet.bubble.antigravity_quota = old
+        pet.bubble.antigravity_snapshot = {'session_turns': {sid: {'total': 7, 'turn_step': 1}}}
+        start, = tasks.accept(packet('PreInvocation'))
+        pet.on_activity(start)
+        self.assertIs(pet._antigravity_turn_baselines[sid]['quota'], old)
+        pet.bubble.antigravity_quota = quota(now-5, 69.2, 80, reset)
+        for event in tasks.accept(packet('PreToolUse')):
+            pet.on_activity(event)
+        self.assertIs(pet._antigravity_turn_baselines[sid]['quota'], old)
+        worker = SimpleNamespace(start=Mock(), isRunning=lambda:False)
+        pet.antigravity_data = worker
+        pet._antigravity_data_refreshing = True
+        done, = tasks.accept(packet('Stop', idle=True, reason='model_stop', failed=False))
+        with patch.object(pet, 'notify') as notify:
+            pet.on_activity(done)
+            pet.on_activity(done)
+        notify.assert_called_once()
+        self.assertNotIn(sid, pet._antigravity_turn_baselines)
+        self.assertIn(sid, pet._antigravity_pending_costs)
+        worker.start.assert_not_called()
+        worker.snapshot, worker.quota = None, old
+        pet.antigravity_data_ready()
+        self.assertNotIn('本轮', pet.bubble._speech_text)
+        app.processEvents()
+        worker.start.assert_called_once()
+        self.assertEqual(worker.priority_sessions[0], sid)
+        self.assertEqual(pet.bubble.card_source, 'codex')
+        self.assertFalse(pet.bubble.isVisible())
+        worker.snapshot = {
+            'report': {'day': '2026-11-23'}, 'session_turns': {sid: {'total': 7, 'turn_step': 1}},
+            'session_requests': {sid: [{'stamp': now}]}}
+        worker.quota = old
+        with patch('desktop.QTimer.singleShot') as defer:
+            pet.antigravity_data_ready()
+        self.assertNotIn('本轮', pet.bubble._speech_text)
+        self.assertNotIn('5h', pet.bubble._speech_text)
+        self.assertTrue(any(item.args[0] == 8100 for item in defer.call_args_list))
+        pet._antigravity_pending_costs[sid]['retry_at'] = time.monotonic()-1
+        pet.request_antigravity_data()
+        worker.snapshot = {
+            'report': {'day': '2026-11-23'}, 'session_turns': {sid: {'total': 2400, 'turn_step': 14}},
+            'session_requests': {sid: [{'stamp': now}]}}
+        worker.quota = quota(time.time(), 68.2, 99, reset+700)
+        pet.antigravity_data_ready()
+        self.assertIn('本轮 2.4K Token', pet.bubble._speech_text)
+        self.assertIn('Claude 5h -1.8%', pet.bubble._speech_text)
+        self.assertNotIn('一周', pet.bubble._speech_text)
+        self.assertNotIn(sid, pet._antigravity_pending_costs)
+
+        for event in tasks.accept(packet('PreInvocation')):
+            pet.on_activity(event)
+        self.assertIn(sid, pet._antigravity_turn_baselines)
+        for event in tasks.accept(packet('Stop', idle=True, reason='user_canceled', failed=False)):
+            pet.on_activity(event)
+        self.assertNotIn(sid, pet._antigravity_turn_baselines)
+        for event in tasks.accept(packet('PreInvocation')):
+            pet.on_activity(event)
+        pet.on_activity({'kind': 'antigravity_presence', 'open': False})
+        self.assertFalse(pet._antigravity_turn_baselines)
+        self.assertEqual(worker.start.call_count, 2)
+
     def test_rollout_tail_recovers_from_offline_when_logs_appear(self):
         from enhanced_core import RolloutTail
         base=Path(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir())/'bailong-rollout-recovery-test'
@@ -244,6 +332,90 @@ class StatusRecoveryTests(unittest.TestCase):
         self.assertEqual(status['state'],'working')
         self.assertEqual(status['active'],1)
 
+    def test_presence_poll_uses_hub_and_distinguishes_unavailable_from_empty(self):
+        from threading import Event, Lock
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from enhanced import ActivityThread
+
+        scan=SimpleNamespace(watch_antigravity=True,stop=Event(),event=Mock(),
+                             context_lock=Lock(),antigravity_sessions=(),antigravity_turns={})
+        with patch('desktop_services.codex_desktop_open',return_value=False), \
+                patch('antigravity.desktop_open',return_value=False), \
+                patch('antigravity.conversation_overview',return_value={}), \
+                patch('antigravity_ls.discover_live_hub',side_effect=[{'pid':1},{'pid':1},None]), \
+                patch('antigravity_ls.fetch_live_waiting_projects',side_effect=[None,{}]) as fetch:
+            ActivityThread.read_presence(scan)
+            self.assertEqual(scan.event.emit.call_args.args[0],dict(kind='antigravity_presence',open=True))
+            ActivityThread.read_presence(scan)
+            self.assertEqual(scan.event.emit.call_args.args[0],dict(kind='antigravity_waiting',waiting={}))
+            ActivityThread.read_presence(scan)
+            self.assertEqual(scan.event.emit.call_args_list[-2].args[0],dict(kind='antigravity_presence',open=False))
+            self.assertEqual(fetch.call_count,2)
+
+    def test_language_server_waiting_enters_updates_and_clears_without_completion(self):
+        from types import SimpleNamespace
+        from PySide6.QtCore import QEvent
+        from desktop import DesktopPet
+
+        app=_qt_app()
+        _,patches=self._isolated_state_patches('bailong-agy-waiting-test')
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        pet=DesktopPet(monitor=False)
+        self.addCleanup(lambda:(pet.close(),app.processEvents(),app.sendPostedEvents(None,QEvent.Type.DeferredDelete),app.processEvents()))
+        pet.apply_settings(dict(antigravity_enabled=True,wandering=False,random_actions=False),save=False)
+        sid=PREFIX+CONVERSATION
+        indicator=pet.bubble.status_indicator
+        tasks=Tasks()
+        pet.antigravity_bridge=SimpleNamespace(tasks=tasks,server=SimpleNamespace(isListening=lambda:False))
+
+        def push(waiting):
+            pet.on_activity(dict(kind='antigravity_waiting',waiting=waiting))
+
+        def expect(state, waiting):
+            self.assertEqual(pet.bubble.roster.items[sid]['state'],state)
+            self.assertEqual(pet.reactions.sessions[sid]['state'],state)
+            self.assertEqual(indicator.waiting,waiting)
+
+        value=dict(session=sid,state='waiting',waiting_reason='input',display='提问等待回答',title='测试项目',step_index=1)
+        with patch.object(pet,'notify') as notify, patch.object(indicator,'notify_complete') as complete:
+            push({sid:value})
+            expect('waiting',1)
+            self.assertEqual((indicator.state,indicator.active),('waiting',1))
+            self.assertEqual(pet.bubble.roster.items[sid]['title'],'测试项目')
+            with patch.object(pet.bubble,'task_updated', wraps=pet.bubble.task_updated) as task_updated:
+                push({sid:dict(value,updated_at_ms=100)})
+                task_updated.assert_not_called()
+            hook=tasks.accept(packet('PreInvocation'))[0]
+            pet.on_activity(hook)
+            expect('waiting',1)
+            push({sid:dict(value,waiting_reason='approval',display='终端命令待确认',step_index=2)})
+            self.assertEqual(pet.bubble.roster.items[sid]['waiting_reason'],'approval')
+            self.assertEqual(indicator.active,1)
+            pet.on_activity(dict(kind='status',state='waiting',active=1,waiting=1))
+            self.assertEqual((indicator.active,indicator.waiting),(2,2))
+            pet.on_activity(dict(kind='status',state='idle',active=0,waiting=0))
+            push({})
+            expect('thinking',0)
+            tasks.active.clear()
+            push({sid:value})
+            push({})
+            expect('idle',0)
+            push({sid:value})
+            pet.antigravity_bridge=None
+            pet.on_activity(dict(kind='antigravity_presence',open=False))
+            expect('idle',0)
+            pet.on_activity(dict(kind='antigravity_presence',open=True))
+            push({sid:value})
+            pet.apply_settings(dict(antigravity_enabled=False),save=False)
+            expect('idle',0)
+            push({sid:value})
+            expect('idle',0)
+            complete.assert_not_called()
+            notify.assert_not_called()
+
     def test_antigravity_combined_status_does_not_inherit_codex_offline(self):
         from types import SimpleNamespace
         from PySide6.QtCore import QEvent
@@ -254,6 +426,8 @@ class StatusRecoveryTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         pet=DesktopPet(monitor=False)
+        refresh=patch.object(pet,'request_antigravity_data')
+        refresh.start();self.addCleanup(refresh.stop)
         self.addCleanup(lambda:(pet.close(),APP.processEvents(),APP.sendPostedEvents(None,QEvent.Type.DeferredDelete),APP.processEvents()))
         pet.apply_settings(dict(antigravity_enabled=True,wandering=False,random_actions=False),save=False)
 
@@ -381,13 +555,15 @@ class StatusRecoveryTests(unittest.TestCase):
             base,
             bridge=SimpleNamespace(server=SimpleNamespace(isListening=lambda:True)),
             quota=q_low,
-            snapshot={'unavailable':False,'partial':False,'readable_files':2},
+            snapshot={'unavailable':False,'partial':False,'readable_files':2,'user_status':{'plan_name':'Pro'}},
             enabled=True,
             presence=True,
             now=now,
         )
         self.assertEqual([item['state'] for item in diag['items'] if item['key'] in ('app','bridge','usage')],['available','available','available'])
         self.assertNotIn('·',diag['summary'])
+        self.assertEqual(next(item['summary'] for item in diag['items'] if item['key']=='quota'),
+                         '额度已刷新（1 个模型组，Pro）')
 
         # 4. SurfacePolicy foreground match includes antigravity.exe when antigravity_enabled is True.
         from PySide6.QtCore import QObject

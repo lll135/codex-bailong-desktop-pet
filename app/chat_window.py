@@ -20,6 +20,7 @@ from chat_protocol import ProviderValidationError,normalize_provider,endpoint_fo
 from ui_theme import hide_scrollbars
 from typography import FONT_CSS,ui_font
 from theme_registry import color as theme_color
+from chat_markdown import PROP_INLINE_ROLE, render_transcript, restyle_transcript, safe_href
 from card_motion import AnimatedDisclosure
 from data_page_motion import PageFade
 from panel_transition import settle_visible
@@ -67,41 +68,63 @@ def chat_symbol(text,tip,slot,parent=None):
 
 
 class ChatTranscript(QTextEdit):
-    """Plain selectable text with message rhythm; streaming still appends only."""
+    """Selectable native transcript with Markdown formatting; streaming appends cleanly."""
     def __init__(self,parent=None):
-        super().__init__(parent);self._user_ranges=[];self._message_layout=[];self._formatting=False;self._action_position=None
+        super().__init__(parent);self._meta=dict(user_ranges=[],code_ranges=[],quote_ranges=[],hr_positions=[],action_position=None);self._user_ranges=self._meta['user_ranges'];self._formatting=False;self._action_position=None;self._link_press=None
         self.setReadOnly(True);self.setAcceptRichText(False);self.setUndoRedoEnabled(False)
         self.setFrameShape(QFrame.Shape.NoFrame);self.setFont(ui_font(12));self.document().setDocumentMargin(0)
         self.setPlaceholderText('和白龙聊聊')
         set_theme_style(self,'QTextEdit{'+FONT_CSS+'font-size:12px;color:#393343;background:transparent;border:0;padding:0;selection-background-color:#e8dff0;selection-color:#393343;}')
-        self.viewport().setAutoFillBackground(False)
+        self.viewport().setAutoFillBackground(False);self.viewport().setMouseTracking(True)
         self.actions=QWidget(self.viewport());row=QHBoxLayout(self.actions);row.setContentsMargins(0,0,0,0);row.setSpacing(9)
         self.copy_button=QPushButton('复制');self.retry_button=QPushButton('重试')
         for button in (self.copy_button,self.retry_button):
             set_theme_style(button,'QPushButton{'+FONT_CSS+'font-size:10px;color:#706879;background:transparent;border:0;padding:0;}QPushButton:hover{color:#393343;}')
             button.setCursor(Qt.CursorShape.PointingHandCursor);row.addWidget(button)
         self.actions.hide();self.verticalScrollBar().valueChanged.connect(self._position_actions)
-    def set_message_layout(self,messages,busy):
-        parts=[];self._message_layout=[];position=0
-        for message in messages:
-            if parts:position+=2
-            prefix='白龙\n' if message['role']=='assistant' else ''
-            part=prefix+message['content'];length=len(part.encode('utf-16-le'))//2
-            self._message_layout.append(dict(start=position,end=position+length,body=position+len(prefix),role=message['role'],text=message['content']))
-            parts.append(part);position+=length
-        self._action_position=position if messages and not busy else None
-        self.copy_button.setVisible(bool(messages) and messages[-1]['role']=='assistant')
-        self.actions.setVisible(self._action_position is not None)
-        frame=self.document().rootFrame().frameFormat();frame.setTopMargin(5 if messages and messages[0]['role']=='user' else 0);frame.setBottomMargin(7);self.document().rootFrame().setFrameFormat(frame)
-        return '\n\n'.join(parts)
+    def render_messages(self,messages,busy):
+        self._formatting=True
+        try:
+            self._meta=render_transcript(self.document(),messages,busy,self.viewport().width())
+            self._user_ranges=self._meta['user_ranges']
+            self._action_position=self._meta['action_position']
+            self.copy_button.setVisible(bool(messages) and messages[-1]['role']=='assistant')
+            self.actions.setVisible(self._action_position is not None)
+            last_is_user=bool(messages) and messages[-1]['role']=='user'
+            frame=self.document().rootFrame().frameFormat();frame.setTopMargin(5 if messages and messages[0]['role']=='user' else 0)
+            frame.setBottomMargin((40 if last_is_user else 32) if self._action_position is not None else 7);self.document().rootFrame().setFrameFormat(frame)
+            self._position_actions();self.viewport().update()
+        finally:self._formatting=False
+    def append_stream_text(self,suffix):
+        if not suffix:return
+        cursor=QTextCursor(self.document());cursor.movePosition(QTextCursor.MoveOperation.End)
+        cfmt=QTextCharFormat();cfmt.setFont(ui_font(12));cfmt.setForeground(QColor(theme_color('#393343')));cfmt.setProperty(PROP_INLINE_ROLE,'normal')
+        lines=suffix.replace('\r\n','\n').replace('\r','\n').split('\n')
+        if lines[0]:cursor.insertText(lines[0],cfmt)
+        if len(lines)>1:
+            width=max(80.0,float(self.viewport().width() or 334))
+            bfmt=QTextBlockFormat();bfmt.setLeftMargin(3.0);bfmt.setRightMargin(max(3.0,width*.04));bfmt.setTopMargin(7.0)
+            bfmt.setLineHeight(22.2,QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+            for line in lines[1:]:
+                cursor.insertBlock(bfmt)
+                if line:cursor.insertText(line,cfmt)
     def _position_actions(self):
         if self._action_position is None:return
-        cursor=QTextCursor(self.document());cursor.setPosition(min(self._action_position,self.document().characterCount()-1))
+        cursor=QTextCursor(self.document());cursor.movePosition(QTextCursor.MoveOperation.End)
         buttons=[button for button in (self.copy_button,self.retry_button) if not button.isHidden()]
         for button in buttons:
             button.ensurePolished();button.setFixedSize(round(QFontMetricsF(button.font()).horizontalAdvance(button.text())),16)
         self.actions.resize(sum(button.width() for button in buttons)+max(0,len(buttons)-1)*9,16)
-        self.actions.layout().setGeometry(self.actions.rect());self.actions.move(3,self.cursorRect(cursor).bottom()+9)
+        self.actions.layout().setGeometry(self.actions.rect())
+        top=self.cursorRect(cursor).bottom()+9
+        if self._user_ranges and self.copy_button.isHidden():
+            item=self._user_ranges[-1]
+            layout=self.document().documentLayout();offset=self.verticalScrollBar().value()
+            a=layout.blockBoundingRect(self.document().findBlock(item['start']))
+            b=layout.blockBoundingRect(self.document().findBlock(max(item['start'],item['end']-1)))
+            bubble_bottom=a.top()-offset-(5 if item['start']==0 else 8)+(b.bottom()-a.top()+20.2)
+            top=max(top,round(bubble_bottom)+6)
+        self.actions.move(3,top)
     def resizeEvent(self,event):
         super().resizeEvent(event)
         if hasattr(self,'actions'):self.refresh_theme_colors()
@@ -110,44 +133,58 @@ class ChatTranscript(QTextEdit):
         self._formatting=True
         try:
             selected=self.textCursor();bar=self.verticalScrollBar();scroll=bar.value()
-            edit=QTextCursor(self.document());edit.beginEditBlock()
-            self._user_ranges=[];block=self.document().begin();index=0;metric=QFontMetricsF(ui_font(12));width=self.viewport().width()
-            for item in self._message_layout:
-                if item['role']=='user':
-                    measured=max((metric.horizontalAdvance(line) for line in item['text'].split('\n')),default=0)
-                    item['width']=min(width*.88,max(24,measured+22));item['x']=width-item['width']
-                    self._user_ranges.append(item)
-            while block.isValid():
-                while index+1<len(self._message_layout) and block.position()>=self._message_layout[index+1]['start']:index+=1
-                item=self._message_layout[index] if self._message_layout else dict(start=0,end=0,body=0,role='assistant')
-                text=block.text();role=item['role'];heading=role=='assistant' and block.position()==item['start'];separator=block.position()>item['end']
-                first=block.position()==item['start'];last=block.position()+len(text.encode('utf-16-le'))//2>=item['end']
-                cursor=QTextCursor(block);fmt=QTextBlockFormat()
-                fmt.setLeftMargin(item.get('x',0)+11 if role=='user' and not separator else 3);fmt.setRightMargin(11 if role=='user' else max(3,width*.04))
-                fmt.setLineHeight(12 if separator else (18.5 if heading else 22.2),QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-                fmt.setTopMargin(8 if role=='user' and first else (7 if role=='assistant' and not heading and block.position()!=item['body'] and not separator else 0))
-                bottom=8 if role=='user' and last and not separator else (3 if heading else 0)
-                if self._action_position is not None and last and index==len(self._message_layout)-1:bottom+=25
-                fmt.setBottomMargin(bottom)
-                cursor.setBlockFormat(fmt);char=QTextCharFormat();f=ui_font(12)
-                if heading:f.setPixelSize(10)
-                char.setFont(f)
-                char.setForeground(QColor(theme_color('#706879' if heading else '#393343')))
-                cursor.select(QTextCursor.SelectionType.BlockUnderCursor);cursor.setCharFormat(char)
-                block=block.next()
-            edit.endEditBlock()
+            restyle_transcript(self.document(),self._meta,self.viewport().width(),self._action_position is not None)
             self.setTextCursor(selected);bar.setValue(scroll);self._position_actions();self.viewport().update()
         finally:self._formatting=False
+    def mouseMoveEvent(self,event):
+        href=safe_href(self.anchorAt(event.position().toPoint()))
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if href else Qt.CursorShape.IBeamCursor)
+        super().mouseMoveEvent(event)
+    def mousePressEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton:
+            self._link_press=(event.position().toPoint(),self.anchorAt(event.position().toPoint()))
+        super().mousePressEvent(event)
+    def mouseReleaseEvent(self,event):
+        super().mouseReleaseEvent(event)
+        if event.button()==Qt.MouseButton.LeftButton and self._link_press is not None:
+            start_pt,start_href=self._link_press;self._link_press=None
+            cur_pt=event.position().toPoint()
+            target=safe_href(self.anchorAt(cur_pt) or start_href)
+            if (cur_pt-start_pt).manhattanLength()<=6 and not self.textCursor().hasSelection() and target and target==safe_href(start_href):
+                QDesktopServices.openUrl(QUrl(target))
     def paintEvent(self,event):
         # Text remains one native document, so selection across messages works.
         painter=QPainter(self.viewport());painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        layout=self.document().documentLayout();offset=self.verticalScrollBar().value();vp=QRectF(self.viewport().rect())
         painter.setPen(Qt.PenStyle.NoPen);painter.setBrush(QColor(theme_color('#e8dff0')))
-        layout=self.document().documentLayout();offset=self.verticalScrollBar().value()
         for item in self._user_ranges:
             a=layout.blockBoundingRect(self.document().findBlock(item['start']));b=layout.blockBoundingRect(self.document().findBlock(max(item['start'],item['end']-1)))
             rect=QRectF(item['x'],a.top()-offset-(5 if item['start']==0 else 8),item['width'],b.bottom()-a.top()+20.2)
-            if rect.intersects(QRectF(self.viewport().rect())):
+            if rect.intersects(vp):
                 x,y,w,h=rect.x(),rect.y(),rect.width(),rect.height();path=QPainterPath();path.moveTo(x+11,y);path.lineTo(x+w-11,y);path.quadTo(x+w,y,x+w,y+11);path.lineTo(x+w,y+h-3);path.quadTo(x+w,y+h,x+w-3,y+h);path.lineTo(x+11,y+h);path.quadTo(x,y+h,x,y+h-11);path.lineTo(x,y+11);path.quadTo(x,y,x+11,y);painter.drawPath(path)
+        code_ranges=self._meta.get('code_ranges',())
+        if code_ranges:
+            card_w=max(40.0,self.viewport().width()-8)
+            painter.setBrush(QColor(theme_color('#f5f2f7')));painter.setPen(QPen(QColor(theme_color('#ded2e7')),1))
+            for r in code_ranges:
+                a=layout.blockBoundingRect(self.document().findBlock(r['start']));b=layout.blockBoundingRect(self.document().findBlock(r['end']))
+                rect=QRectF(3.0,a.top()-offset-4.0,card_w,(b.bottom()-a.top())+8.0)
+                if rect.intersects(vp):painter.drawRoundedRect(rect,7.0,7.0)
+        quote_ranges=self._meta.get('quote_ranges',())
+        if quote_ranges:
+            painter.setPen(Qt.PenStyle.NoPen);painter.setBrush(QColor(theme_color('#8b78a6')))
+            for r in quote_ranges:
+                a=layout.blockBoundingRect(self.document().findBlock(r['start']));b=layout.blockBoundingRect(self.document().findBlock(r['end']))
+                rect=QRectF(4.0,a.top()-offset+2.0,2.5,max(12.0,(b.bottom()-a.top())-4.0))
+                if rect.intersects(vp):painter.drawRoundedRect(rect,1.25,1.25)
+        hr_positions=self._meta.get('hr_positions',())
+        if hr_positions:
+            painter.setPen(QPen(QColor(theme_color('#ded2e7')),1))
+            x2=max(20.0,self.viewport().width()-6.0)
+            for pos in hr_positions:
+                rect=layout.blockBoundingRect(self.document().findBlock(pos))
+                y=rect.center().y()-offset
+                if -2<=y<=vp.height()+2:painter.drawLine(QPointF(3.0,y),QPointF(x2,y))
         painter.end();super().paintEvent(event)
 
 
@@ -436,7 +473,7 @@ class ChatWindow(QWidget):
         self.provider_page=None;self.settings_page=None;self.preferences_page=None;self._provider_from_settings=False
         self.session_actions=None
         self.account_job=None;self.account_preparing=False;self.chatgpt_models={}
-        self._stream_pending=[];self._rendered_text='';self._rendered_session=None
+        self._stream_pending=[];self._rendered_text='';self._rendered_session=None;self._rendered_key=None
         self.stream_timer=QTimer(self);self.stream_timer.setSingleShot(True);self.stream_timer.setInterval(33);self.stream_timer.timeout.connect(self.flush_stream)
         self.setWindowTitle('和白龙聊天');self.resize(580,650)
         self.setObjectName('chat_window')
@@ -535,27 +572,19 @@ class ChatWindow(QWidget):
         self.sessions.blockSignals(True);self.sessions.clear()
         for s in self.store.sessions:self.sessions.addItem(s['title'],s['id'])
         self.sessions.setCurrentIndex(self.sessions.findData(self.session['id']));self.sessions.blockSignals(False);self.refresh_service_summary();self.render()
-    def _replace_text(self,text):
-        from performance_metrics import METRICS
-        with METRICS.span('chat_document_update'):
-            bar=self.transcript.verticalScrollBar();at_end=bar.value()>=bar.maximum()-10;scroll=bar.value()
-            # An independent end cursor leaves the user's selection untouched.
-            if self._rendered_session==self.session['id'] and text.startswith(self._rendered_text):
-                suffix=text[len(self._rendered_text):]
-                if suffix:
-                    cursor=QTextCursor(self.transcript.document());cursor.movePosition(QTextCursor.MoveOperation.End);cursor.insertText(suffix)
-                    METRICS.add('chat_append',bytes_read=len(suffix.encode('utf-8')))
-            elif text!=self._rendered_text or self._rendered_session!=self.session['id']:
-                self.transcript.setPlainText(text);METRICS.add('chat_full_reset')
-            self._rendered_text=text;self._rendered_session=self.session['id']
-            bar.setValue(bar.maximum() if at_end else scroll)
     def render(self):
         self.stream_timer.stop();self._stream_pending.clear()
         messages=list(self.session['messages'])
         if self.busy and not self.account_preparing:messages.append(dict(role='assistant',content=self.partial))
-        text=self.transcript.set_message_layout(messages,self.busy)
-        self._replace_text(text)
-        self.transcript.refresh_theme_colors()
+        key=(self.session['id'],bool(self.busy),bool(self.account_preparing),tuple((m.get('role'),m.get('content')) for m in messages))
+        if key!=self._rendered_key:
+            from performance_metrics import METRICS
+            with METRICS.span('chat_document_update'):
+                bar=self.transcript.verticalScrollBar();at_end=bar.value()>=bar.maximum()-10;scroll=bar.value()
+                self.transcript.render_messages(messages,self.busy)
+                METRICS.add('chat_full_reset')
+                bar.setValue(bar.maximum() if at_end else scroll)
+            self._rendered_key=key;self._rendered_session=self.session['id'];self._rendered_text=self.transcript.toPlainText()
         self.send_button.setEnabled(not self.busy);self.send_button.setVisible(not self.busy)
         pending=self.session.get('antigravity_pending')
         can_retry=bool(self.session['messages']) and (self.session.get('service')!='antigravity' or bool(pending))
@@ -568,15 +597,27 @@ class ChatWindow(QWidget):
         stop_hint='请求 Antigravity 停止当前回复' if self.session.get('service')=='antigravity' else '停止'
         self.stop_button.setToolTip(stop_hint)
         self.service_button.setEnabled(not self.busy)
+        if not self.busy and self.session.get('service')=='antigravity' and pending and not self.status.text():
+            self.status.setText('上条消息尚未发出，请点下方「重试」重新发送，或新建会话。' if self.session.get('antigravity_not_sent') else '上条 Antigravity 回复尚未取回，请点下方「重试」获取回复，或新建会话。')
         self.transcript._position_actions()
     def flush_stream(self):
         self.stream_timer.stop()
         if not self._stream_pending:return
         suffix=''.join(self._stream_pending);self._stream_pending.clear()
-        if self.busy:self._replace_text(self._rendered_text+suffix)
+        if self.busy:
+            from performance_metrics import METRICS
+            with METRICS.span('chat_document_update'):
+                bar=self.transcript.verticalScrollBar();at_end=bar.value()>=bar.maximum()-10;scroll=bar.value()
+                self.transcript.append_stream_text(suffix)
+                METRICS.add('chat_append',bytes_read=len(suffix.encode('utf-8')))
+                bar.setValue(bar.maximum() if at_end else scroll)
+            self._rendered_text=self.transcript.toPlainText()
+            self._rendered_key=(self.session['id'],True,bool(self.account_preparing),tuple((m.get('role'),m.get('content')) for m in self.session['messages'])+(('assistant',self.partial),))
     def switch(self):
         self.confirmation.cancel()
         if self.busy:self.stop()
+        if self.status.text() in ('上条消息尚未发出，请点下方「重试」重新发送，或新建会话。','上条 Antigravity 回复尚未取回，请点下方「重试」获取回复，或新建会话。','还有一条待确认的 Antigravity 消息。请点重试获取回复，或新建会话。'):
+            self.status.setText('')
         selected=next((s for s in self.store.sessions if s['id']==self.sessions.currentData()),None)
         if selected:self.session=selected;self.refresh_service_summary();self.render()
     def new(self):
@@ -814,7 +855,7 @@ class ChatWindow(QWidget):
             self.status.setText('请先在聊天设置配置桥接，并打开 Antigravity 桌面 App。');return
         pending=self.session.get('antigravity_pending')
         if pending and not retry:
-            self.status.setText('还有一条待确认的 Antigravity 消息。请点重试获取回复，或新建会话。');return
+            self.status.setText('上条消息尚未发出，请点下方「重试」重新发送，或新建会话。' if self.session.get('antigravity_not_sent') else '还有一条待确认的 Antigravity 消息，请点下方「重试」获取回复，或新建会话。');return
         if retry and not pending:return
         chat=self.session.get('antigravity_chat') or uuid.uuid4().hex
         previous=self.session.get('antigravity_previous','')

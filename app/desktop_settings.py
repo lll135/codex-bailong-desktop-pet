@@ -111,10 +111,10 @@ class SettingsDialog(QDialog):
         sidebar=QWidget();sidebar.setObjectName('settings_sidebar');sidebar.setFixedWidth(57)
         nav=QVBoxLayout(sidebar);nav.setContentsMargins(0,0,8,0);nav.setSpacing(4)
         set_theme_style(sidebar,'QWidget#settings_sidebar{border:0;border-right:1px solid #e4dfea;background:transparent;}')
-        for index,label in enumerate(('面板','人物','运行','素材','闲聊','维护')):
+        for index,label in enumerate(('面板','人物','运行','素材','台词','维护')):
             button=QPushButton(label);button.setObjectName('settings_category_'+str(index));button.setCheckable(True);button.setFixedHeight(33)
             button.setAccessibleName(self.page_titles[index]);button.setCursor(Qt.CursorShape.PointingHandCursor)
-            set_theme_style(button,'QPushButton{'+FONT_CSS+f'font-size:11px;min-height:33px;max-height:33px;border:0;border-radius:6px;background:{PANEL};color:{MUTED};padding:0;}}QPushButton:hover{{background:{SELECTED};color:{INK};}}QPushButton:checked,QPushButton:checked:hover{{background:{SELECTED};color:{PRIMARY};}}')
+            set_theme_style(button,'QPushButton{'+FONT_CSS+f'font-size:11px;min-height:33px;max-height:33px;border:0;border-radius:6px;background:{PANEL};color:{MUTED};padding:0;}}QPushButton:hover{{background:{SELECTED};color:{INK};}}QPushButton:checked,QPushButton:checked:hover{{background:{BORDER};color:{PRIMARY};}}')
             button.clicked.connect(lambda checked=False,i=index:self.tabs.setCurrentIndex(i));nav.addWidget(button);self.category_buttons.append(button)
         nav.addStretch();body_row.addWidget(sidebar)
         right=QWidget();right.setMinimumWidth(0);right_row=QVBoxLayout(right);right_row.setContentsMargins(0,0,1,0);right_row.setSpacing(9)
@@ -167,6 +167,7 @@ class SettingsDialog(QDialog):
         if frame is None and motion and previous!=index and self.isVisible() and motion_enabled():frame=motion.snapshot(self.tabs.widget(previous))
         if motion:motion.clear()
         self.build_page(index)
+        if previous!=index:self.status.setText('')
         if index==2:self.sync_from_pet(read_startup=True)
         for i,button in enumerate(self.category_buttons):button.setChecked(i==index)
         self.category_title.setText(self.page_titles[index]);self.tabs.widget(index).verticalScrollBar().setValue(0);self.update_draft_state()
@@ -449,7 +450,7 @@ class SettingsDialog(QDialog):
     def build_page_4(self):
         pet=self.pet
         chat=self.tab('闲聊与台词')
-        self.section(chat,'自动台词',None)
+        self.section(chat,'触发与间隔',None)
         self.check(chat,'self_talk','启用自动台词')
         self.check(chat,'talk_quiet','Codex 工作时不自言自语')
         self.number(chat,'talk_min','最短间隔',5,3600,5,suffix=' 秒');self.number(chat,'talk_max','最长间隔',5,7200,5,suffix=' 秒')
@@ -554,12 +555,15 @@ class SettingsDialog(QDialog):
         button,title=self.refresh_buttons[key];button.setEnabled(not busy);button.setText('查询中…' if busy else title)
     def tab(self,title):
         if title in self._page_forms:return self._page_forms[title]
-        widget=QWidget();widget.setMinimumWidth(0);form=QFormLayout(widget);form.setVerticalSpacing(4);form.setHorizontalSpacing(7);form.setContentsMargins(0,0,0,10)
+        widget=QWidget();widget.setMinimumWidth(0)
+        vbox=QVBoxLayout(widget);vbox.setContentsMargins(0,0,0,10);vbox.setSpacing(0)
+        form=QFormLayout();form.setVerticalSpacing(4);form.setHorizontalSpacing(7);form.setContentsMargins(0,0,0,0)
         widget.setObjectName('settings_category');set_theme_style(widget,f'QWidget#settings_category{{background:transparent;}}QLabel{{'+FONT_CSS+f'font-size:11px;color:{INK};background:transparent;}}')
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows);form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        # Lazy pages publish their real minimum before the first scroll-area
-        # layout, rather than briefly squeezing nested download/update panels.
-        form.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
+        # Keep every category top-aligned even on sparse pages, while letting
+        # the outer layout publish a deterministic minimum size before scroll.
+        vbox.addLayout(form);vbox.addStretch(1)
+        vbox.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         area=hide_scrollbars(QScrollArea());area.setWidgetResizable(True);area.setFrameShape(QScrollArea.Shape.NoFrame);area.setMinimumWidth(0)
         set_theme_style(area,'QScrollArea{border:0;background:transparent;}')
         area.setWidget(widget)
@@ -721,10 +725,11 @@ class SettingsDialog(QDialog):
             for key in ('talk_quiet','talk_min','talk_max'):self.fields[key].setEnabled(talking)
             self.lines.setEnabled(talking)
     def defaults(self):
+        before=copy.deepcopy(self.draft.values)
         for key,tab in self.field_tabs.items():
             if tab==self.tabs.currentIndex() and key in DEFAULTS:self.draft.set(key,DEFAULTS[key])
         self.fill(self.draft.values);self.update_draft_state();self.preview_theme_draft();self.request_size_preview()
-        self.status.setText('已载入本页默认值，保存后保留。')
+        self.status.setText('已载入本页默认值，保存后保留。' if self.draft.values!=before else '本页已是默认设置。')
     def apply(self):
         values=self.draft.changes();startup=values.pop('startup',None);codex_startup=values.pop('codex_startup',None);messages=[]
         if values:

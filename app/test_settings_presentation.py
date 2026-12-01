@@ -252,5 +252,19 @@ class SettingsPresentationTests(unittest.TestCase):
         panel.set_state(dict(panel.controller.snapshot(),latest='1.14.0',phase='available',notes='新的更新说明',url='https://example.invalid'))
         APP.processEvents();self.assertEqual(area.horizontalScrollBar().maximum(),0)
 
+    def test_self_talk_page_stays_compact_top_aligned_without_duplicate_heading(self):
+        from PySide6.QtWidgets import QLabel
+        self.editor.resize(334,520);APP.processEvents()
+        area=self.page(4);APP.processEvents()
+        self.assertEqual(self.editor.category_buttons[4].text(),'台词')
+        labels=[lbl.text() for lbl in area.widget().findChildren(QLabel)]
+        self.assertNotIn('自动台词',labels)
+        self.assertIn('触发与间隔',labels)
+        self.assertLess(self.editor.lines.geometry().bottom(),340)
+        self.editor.defaults();APP.processEvents()
+        self.assertEqual(self.editor.status.text(),'本页已是默认设置。')
+        self.page(0);APP.processEvents()
+        self.assertEqual(self.editor.status.text(),'')
+
 
 if __name__=='__main__':unittest.main()

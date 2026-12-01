@@ -121,6 +121,22 @@ def schedule_brief(snapshot):
     if stamp<=time.time():return name+' '+local_time(stamp)+' · 待确认'
     return name+' ≤ '+local_time(stamp)
 
+class CardTitleButton(CodexWordmarkButton):
+    def paintEvent(self,event):
+        plan=self.property('planSubtitle')
+        if not plan:
+            super().paintEvent(event)
+            return
+        painter=QPainter(self)
+        painter.setFont(self.font())
+        painter.setPen(theme_color('#8b78a6' if self.underMouse() else '#75618d'))
+        painter.drawText(QRectF(0,0,self.width(),16),Qt.AlignmentFlag.AlignVCenter,self.text())
+        painter.setFont(font(9))
+        painter.setPen(theme_color(MUTED))
+        shown=QFontMetrics(painter.font()).elidedText(plan,Qt.TextElideMode.ElideRight,self.width())
+        painter.drawText(QRectF(0,15,self.width(),11),Qt.AlignmentFlag.AlignVCenter,shown)
+
+
 class Summary(QWidget):
     """At most two lines; elision has a tooltip and an explicit expansion control."""
     expand=Signal()
@@ -451,6 +467,7 @@ class CompactBubble(Bubble):
     antigravityRequested=Signal()
     sourceRequested=Signal(str)
     quotaGroupRequested=Signal(str)
+    antigravitySessionChanged=Signal()
     conversationRequested=Signal(str)
     optionRequested=Signal(str,bool)
     modeChanged=Signal(str)
@@ -823,6 +840,8 @@ class CompactBubble(Bubble):
         title=getattr(self,'_status_title',None);header=getattr(self,'_header',None)
         if title is None or header is None:return
         heading=self._status_heading()
+        app='Antigravity' if self.card_source=='antigravity' else 'Codex'
+        plan=clean_text(((self.antigravity_snapshot or {}).get('user_status') or {}).get('plan_name'),32) if self.card_source=='antigravity' else ''
         active=sum(v['state'] in ('thinking','working','responding','waiting') for v in self.roster.items.values())
         active=max(active,int(self.status_indicator.active))
         count=f'{active} 个会话正在进行' if heading in ('Codex','Antigravity') and active>1 else ''
@@ -841,14 +860,14 @@ class CompactBubble(Bubble):
         if title.property('codexWordmark')!=wordmark:title.setProperty('codexWordmark',wordmark);title.update()
         title_font=font(15 if self.antigravity_enabled else 12)
         if title.font()!=title_font:title.setFont(title_font)
+        if title.property('planSubtitle')!=plan:title.setProperty('planSubtitle',plan);title.update()
         metrics=title.fontMetrics();text=metrics.elidedText(heading,Qt.TextElideMode.ElideRight,text_budget)
         title.setText(text)
         title.setFixedWidth(CodexWordmarkButton.MARK_WIDTH if wordmark else metrics.horizontalAdvance(text)+2)
         cluster.setFixedSize(icon_width+title.width(),28)
-        app='Antigravity' if self.card_source=='antigravity' else 'Codex'
         self.status_indicator.set_source_label(app)
-        title.setToolTip('\n'.join(filter(None,(heading,count,'点击打开 '+app))))
-        title.setAccessibleName('；'.join(filter(None,(heading,count,'点击打开 '+app))))
+        title.setToolTip('\n'.join(filter(None,(heading,plan,count,'点击打开 '+app))))
+        title.setAccessibleName('；'.join(filter(None,(heading,plan,count,'点击打开 '+app))))
         header.layout().activate()
 
     def visible_tasks(self, now=None):
@@ -872,12 +891,16 @@ class CompactBubble(Bubble):
         titles=snapshot.get('session_titles') if isinstance(snapshot.get('session_titles'),dict) else {}
         requests=snapshot.get('session_requests') if isinstance(snapshot.get('session_requests'),dict) else {}
         turns=snapshot.get('session_turns') if isinstance(snapshot.get('session_turns'),dict) else {}
+        contexts=snapshot.get('session_context') or {}
+        breakdowns=snapshot.get('session_context_breakdown') or {}
         choices=[]
         for sid in ordered:
             item=self.roster.items.get(sid) or {}
             title=self.roster.names.get(sid) or titles.get(sid) or item.get('title') or ('Antigravity 会话 '+sid[-4:])
             entries=requests.get(sid) or ()
-            choices.append({'session':sid,'title':clean_text(title,160),'active':sid in active_ids,'request':entries[0] if entries else None,'turn':turns.get(sid)})
+            choices.append({'session':sid,'title':clean_text(title,160),'active':sid in active_ids,
+                            'request':entries[0] if entries else None,'turn':turns.get(sid),
+                            'context':contexts.get(sid),'token_breakdown':breakdowns.get(sid)})
         return choices
 
     def selected_antigravity_session(self,choices=None):
@@ -891,6 +914,7 @@ class CompactBubble(Bubble):
         self.antigravity_selected_session=sid
         if self.expanded and self.card_source=='antigravity' and self.panel_page=='status':
             self.redraw()
+            self.antigravitySessionChanged.emit()
 
     def show_source_menu(self, button):
         from popup_motion import ContextMenu
@@ -977,13 +1001,13 @@ class CompactBubble(Bubble):
         else:
             choices=self.antigravity_session_choices()
             selected=self.selected_antigravity_session(choices)
-            payload=(windows,caption,selected,[(c['session'],c['title'],c['active'],c['request'],c.get('turn')) for c in choices])
+            payload=(windows,caption,selected,choices)
         return json.dumps((self.card_source,tokens,payload),sort_keys=True,ensure_ascii=False,default=str)
     def _status_header(self):
         header=self._status_headers.get(self.expanded)
         if header is None:
             header=QWidget(self.content);header.setObjectName('status_header');header.setFixedHeight(27 if self.expanded else 26);row=QHBoxLayout(header);row.setContentsMargins(0,0,0,0);row.setSpacing(6 if self.expanded else 2)
-            title=CodexWordmarkButton();title.setObjectName('open_codex')
+            title=CardTitleButton();title.setObjectName('open_codex')
             title.setFixedHeight(26)
             title.setFocusPolicy(Qt.FocusPolicy.NoFocus);title.setCursor(Qt.CursorShape.PointingHandCursor)
             set_theme_style(title,'QToolButton{color:#75618d;border:0;padding:0;background:transparent;text-align:left;}QToolButton:hover{color:#8b78a6;}')
@@ -1236,6 +1260,7 @@ class CompactBubble(Bubble):
         quota.set_anomaly(visible_quota_change(snapshot,windows,
             decline_threshold=settings.get('quota_decline_threshold',10),increase_threshold=settings.get('quota_increase_threshold',15)))
         if self.card_source=='antigravity':
+            self._update_header()
             card=getattr(self,'live_rate_card',None)
             if card is not None:
                 from shiboken6 import isValid

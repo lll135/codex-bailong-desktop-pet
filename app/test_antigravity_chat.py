@@ -75,3 +75,39 @@ class AntigravityChatTests(unittest.TestCase):
              patch('antigravity_chat.conversation_overview') as samples:
             with self.assertRaises(ChatFailure):stop_remote_reply(Path('unused'),'chat',OPERATION)
         samples.assert_not_called()
+
+    def test_wait_reply_falls_back_to_native_idle_when_workspace_hook_missing(self):
+        from antigravity import PREFIX
+        remote='1f4e2b37-5941-4291-a4ea-89b40647093e'
+        status=dict(state='sent',remote=remote,started=2)
+        reply=dict(text='result without hook',index=4,truncated=False)
+        running={PREFIX+remote:dict(status='CASCADE_RUN_STATUS_RUNNING',background=0)}
+        idle_bg1={PREFIX+remote:dict(status='CASCADE_RUN_STATUS_IDLE',background=1)}
+        idle_ok={PREFIX+remote:dict(status='CASCADE_RUN_STATUS_IDLE',background=0)}
+        cancel=threading.Event()
+        with patch('antigravity_chat.configured_project',return_value='project'), \
+             patch('antigravity_chat.request',return_value=status), \
+             patch('antigravity_chat.object_file',return_value={}), \
+             patch('antigravity_chat.transcript_reply',return_value=reply), \
+             patch('antigravity_chat.conversation_overview',side_effect=[running,idle_bg1,idle_ok,idle_ok]) as samples, \
+             patch.object(cancel,'wait',return_value=False):
+            self.assertEqual(wait_reply(Path('unused'),'chat',OPERATION,'',None,0,cancel),reply)
+        self.assertEqual(samples.call_count,4)
+
+    def test_wait_reply_resets_idle_counter_when_turn_resumes_running(self):
+        from antigravity import PREFIX
+        remote='1f4e2b37-5941-4291-a4ea-89b40647093e'
+        status=dict(state='sent',remote=remote,started=2)
+        interim=dict(text='interim step',index=4,truncated=False)
+        final=dict(text='final answer',index=6,truncated=False)
+        running={PREFIX+remote:dict(status='CASCADE_RUN_STATUS_RUNNING',background=0)}
+        idle_ok={PREFIX+remote:dict(status='CASCADE_RUN_STATUS_IDLE',background=0)}
+        cancel=threading.Event()
+        with patch('antigravity_chat.configured_project',return_value='project'), \
+             patch('antigravity_chat.request',return_value=status), \
+             patch('antigravity_chat.object_file',return_value={}), \
+             patch('antigravity_chat.transcript_reply',side_effect=[interim,interim,final,final]), \
+             patch('antigravity_chat.conversation_overview',side_effect=[idle_ok,running,idle_ok,idle_ok]) as samples, \
+             patch.object(cancel,'wait',return_value=False):
+            self.assertEqual(wait_reply(Path('unused'),'chat',OPERATION,'',None,0,cancel),final)
+        self.assertEqual(samples.call_count,4)

@@ -19,12 +19,16 @@ from token_analytics import UNKNOWN
 # Internal or preview model codenames without published pricing remain unknown.
 ANTIGRAVITY_RATES = {
     'claude-opus-4-6': (5.0, 0.5, 25.0),
+    'claude-opus-4-5': (5.0, 0.5, 25.0),
     'claude-sonnet-4-6': (3.0, 0.3, 15.0),
     'claude-sonnet-4-5': (3.0, 0.3, 15.0),
+    'claude-haiku-4-5': (1.0, 0.1, 5.0),
     'gemini-2.5-pro': (1.25, 0.125, 10.0),
     'gemini-2.5-flash': (0.30, 0.03, 2.50),
     'gemini-3-pro': (2.0, 0.2, 12.0),
     'gemini-3-flash': (0.50, 0.05, 3.0),
+    'gemini-3.1-pro': (2.0, 0.2, 12.0),
+    'gemini-3.1-flash-lite': (0.25, 0.025, 1.50),
 }
 
 

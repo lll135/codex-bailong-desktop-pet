@@ -76,9 +76,35 @@ def desktop_process(pid):
         return False
 
 
+def turn_quota_changes(baseline, refreshed):
+    if not baseline or not refreshed or refreshed['observed']<=baseline['observed']:
+        return None
+    pools = refreshed['pools']
+    labels = {'5小时': '5h', '一周': '一周'}
+    changed = []
+    comparable = False
+    for group, windows in baseline['pools'].items():
+        current = {window['name']: window for window in pools.get(group, ())}
+        parts = []
+        for window in windows:
+            name = window['name']
+            after = current.get(name)
+            if name not in labels or not after or after['resetsAt'] != window['resetsAt']:
+                continue
+            old, new = window['remaining'], after['remaining']
+            if old is not None and new is not None:
+                comparable = True
+                if round(new-old,1):
+                    parts.append(f'{labels[name]} {new-old:+.1f}%')
+        if parts:
+            changed.append((' '.join((group,*parts))) if len(pools)>1 else ' '.join(parts))
+    return changed if comparable else None
+
+
 def connection_diagnostics(profile, *, bridge=None, quota=None, snapshot=None,
                            enabled=False, presence=None, now=None):
     import time
+    from antigravity_ls import discover_live_hub
     from antigravity_sidecar import endpoint as sidecar_endpoint, installed_token
     profile = Path(profile)
     now = time.time() if now is None else now
@@ -119,10 +145,12 @@ def connection_diagnostics(profile, *, bridge=None, quota=None, snapshot=None,
     token = installed_token(profile)
     ep = sidecar_endpoint(profile)
     observed = quota.get('observed') if isinstance(quota, dict) else None
-    fresh = isinstance(observed, (int, float)) and not isinstance(observed, bool) and now - observed <= 120
+    fresh = type(observed) in (int, float) and -60 <= now - observed <= 120
     pools = (quota or {}).get('pools') or {} if isinstance(quota, dict) else {}
     if fresh and pools:
-        quota_state, quota_summary = 'available', f'额度桥接正常（{len(pools)} 个模型组）'
+        quota_state, quota_summary = 'available', f'额度已刷新（{len(pools)} 个模型组）'
+    elif ep is None and discover_live_hub(profile):
+        quota_state, quota_summary = 'degraded', '检测到运行中的语言服务，额度待刷新'
     elif isinstance(quota, dict) and not pools:
         quota_state, quota_summary = 'degraded', '已连接，账户未提供额度窗口'
     elif ep is not None and observed:
@@ -132,7 +160,12 @@ def connection_diagnostics(profile, *, bridge=None, quota=None, snapshot=None,
     elif token is not None:
         quota_state, quota_summary = 'degraded', '额度桥接已安装，等待 Antigravity 加载'
     else:
-        quota_state, quota_summary = 'unavailable', '未配置额度桥接'
+        quota_state, quota_summary = 'unavailable', '未发现额度桥接或运行中的语言服务'
+    plan = ((snapshot or {}).get('user_status') or {}).get('plan_name')
+    if plan:
+        plan = ' '.join(plan.split())[:40]
+        if plan:
+            quota_summary = quota_summary[:-1] + '，' + plan + '）' if fresh and pools else quota_summary + f'（{plan}）'
     items.append({'key': 'quota', 'title': '额度桥接', 'state': quota_state, 'summary': quota_summary})
 
     conv_dir = profile / '.gemini' / 'antigravity' / 'conversations'

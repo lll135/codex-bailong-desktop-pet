@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import uuid
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -74,6 +74,44 @@ class UsageFieldsTests(unittest.TestCase):
 
 
 class QuotaSnapshotTests(unittest.TestCase):
+    def test_completion_refresh_bypasses_cached_quota_and_keeps_valid_windows_on_fallback(self):
+        from antigravity_data import query_quota
+        now = time.time()
+        def document(stamp, window, fraction):
+            return {'version': 1, 'updatedAtMs': stamp*1000, 'groups': [
+                {'displayName': 'Gemini', 'buckets': [{'window': window, 'remainingFraction': fraction}]}
+            ]}
+        with patch('antigravity_data.request', return_value=document(now-5, '5h', .75)), \
+                patch('antigravity_data.retrieve_user_quota_summary', side_effect=[document(now, '5h', .7), None]), \
+                patch('antigravity_data.get_cascade_model_config_data', return_value=document(now, 'other', .6)) as config:
+            self.assertEqual(query_quota('profile', now-1)['pools']['Gemini'][0]['remaining'], 70)
+            config.assert_not_called()
+            stale = query_quota('profile', now-1)
+            self.assertEqual(stale['pools']['Gemini'][0]['name'], '5小时')
+            self.assertLess(stale['observed'], now-1)
+            config.assert_called_once()
+
+    def test_query_quota_falls_back_in_order(self):
+        from antigravity_data import query_quota
+        from unittest.mock import Mock
+
+        stamp = int(time.time() * 1000)
+        empty = dict(version=1, updatedAtMs=stamp, groups=[])
+        good = dict(empty, groups=[dict(displayName='Gemini', buckets=[dict(window='5h', remainingFraction=.5)])])
+        profile = Path('mock-agy-profile')
+        for sidecar, summary, model, expected_calls in (
+            (good, None, None, 1), (None, good, None, 2), (empty, None, good, 3), (None, None, None, 3),
+        ):
+            with self.subTest(calls=expected_calls, supplied=(sidecar, summary, model)):
+                fetch = Mock()
+                fetch.sidecar.return_value, fetch.summary.return_value, fetch.model.return_value = sidecar, summary, model
+                with patch('antigravity_data.request', fetch.sidecar), \
+                        patch('antigravity_data.retrieve_user_quota_summary', fetch.summary), \
+                        patch('antigravity_data.get_cascade_model_config_data', fetch.model):
+                    result = query_quota(profile)
+                self.assertEqual(fetch.mock_calls, [call.sidecar(profile), call.summary(profile), call.model(profile)][:expected_calls])
+                self.assertEqual(result, normalize_quota(good) if good in (sidecar, summary, model) else None)
+
     def test_zero_remaining_missing_window_and_stale_values(self):
         document = {'version': 1, 'updatedAtMs': 1_790_000_000_000, 'groups': [
             {'displayName': 'Weekly group', 'buckets': [{'window': 'weekly', 'remainingFraction': 0}]},
@@ -215,6 +253,67 @@ class AntigravityBubbleDetailsTests(unittest.TestCase):
             }
         return snap
 
+    def test_language_server_snapshot_reaches_header_context_card_and_chart(self):
+        from antigravity_data import AntigravityData
+        sid, second, third = ['antigravity:'+str(uuid.uuid4()) for _ in range(3)]
+        now = datetime.now()
+        requests = {sid: [{'idx': 1, 'stamp': now.timestamp(), 'output': 65}]}
+        report_rates = {'today': [None]*24, 'today_output': [None]*24, 'days': {now.date().isoformat(): {'rate': 32}}}
+        report_rates['today'][now.hour] = {'rate': 32, 'first_token_ms': None}
+        snap = self._snapshot(requests=requests)
+        snap['recent_sessions'] = [sid, second, third]
+        snap.update(rates=report_rates, historical_rate={'rate': 32, 'historical': True,
+                     'details': [{'session': sid, 'rate': 32, 'stamp': now.timestamp()},
+                                 {'session': third, 'rate': 24}]})
+        snap['report'].update(rates=report_rates, supports_rates=True)
+        breakdown = {'total_tokens': 4000, 'groups': [
+            {'name': name, 'type': name.upper(), 'tokens': count, 'children': []}
+            for name, count in [('System', 1000), ('Tools', 400), ('Chat', 2600), ('Other', 0)]
+        ]}
+        data = {'tok_per_sec': 65.3, 'ttft_ms': 430, 'context_used': 4000,
+                'context_limit': 32000, 'token_breakdown': breakdown, 'model_label': 'Gemini'}
+        worker = AntigravityData('unused-index', 'unused-logs', 'unused-profile')
+        worker.priority_sessions = (second, third)
+        with patch.object(worker.index, 'refresh', return_value=snap), \
+                patch('antigravity_data.query_quota', return_value={'observed': now.timestamp(), 'pools': {}}), \
+                patch('antigravity_data.get_cascade_trajectory_generator_metadata', side_effect=[data, None, data]) as meta, \
+                patch('antigravity.conversation_overview', return_value={sid: {'title': 'Test title'}}), \
+                patch('antigravity_data.fetch_user_plan', return_value={'plan_name': 'Pro'}):
+            worker.run()
+            worker.run()
+            self.assertEqual(meta.call_args_list, [call('unused-profile', sid), call('unused-profile', second)])
+            requests[sid][0]['idx'] = 2
+            worker.run()
+            self.assertEqual(meta.call_count, 3)
+        rate = worker.snapshot['historical_rate']
+        self.assertEqual((rate['rate'], rate['metric'], rate['ttft_ms']), (65.3, 'response_output', 430))
+        self.assertEqual((rate['details'][0]['name'], rate['details'][0]['rate'], rate['details'][1]['rate']),
+                         ('Test title', 65.3, 24))
+        self.assertEqual(report_rates['today'][now.hour], {'rate': 32, 'first_token_ms': 430})
+        self.assertEqual(report_rates['days'][now.date().isoformat()]['first_token_ms'], 430)
+
+        bubble = self._make_bubble()
+        bubble.antigravity_snapshot = worker.snapshot
+        bubble.redraw()
+        drain()
+        self.assertEqual(bubble._status_title.property('planSubtitle'), 'Pro')
+        self.assertIn('Pro', bubble._status_title.accessibleName())
+        self.assertEqual(bubble.live_rate_card.value['rate'], 65.3)
+        card = RecentRequestCard(bubble, bubble.antigravity_session_choices(), sid)
+        self.addCleanup(card.deleteLater)
+        context = card.findChild(QLabel, 'context_token_breakdown')
+        self.assertEqual(context.text(), 'Chat 2.6K  System 1.0K  Tools 400')
+        self.assertIn('12.5%', card.findChild(QLabel, 'context_usage_value').text())
+        plot = TokenPlot(snap, 'day', now=now.timestamp())
+        self.addCleanup(plot.deleteLater)
+        plot.resize(420, 160)
+        plot.grab()
+        self.assertEqual(plot._combo_records[now.hour]['rate_item']['first_token_ms'], 430)
+        bubble.card_source = 'codex'
+        bubble._update_header()
+        self.assertEqual(bubble._status_title.text(), 'Codex')
+        self.assertFalse(bubble._status_title.property('planSubtitle'))
+
     def test_today_tokens_hover_shows_four_part_breakdown_and_updates_in_place(self):
         b = self._make_bubble()
         b.antigravity_snapshot = self._snapshot()
@@ -277,10 +376,16 @@ class AntigravityBubbleDetailsTests(unittest.TestCase):
         b.refresh_status()
         b.size_transition.complete()
         drain()
+        b.select_antigravity_session(sid1)
+        b.size_transition.complete()
+        drain()
         combo = b.details_tabs.findChild(QWidget, 'antigravity_recent_session')
         self.assertIsNotNone(combo)
         self.assertEqual(combo.count(), 2)
+        requested = Mock()
+        b.antigravitySessionChanged.connect(requested)
         combo.setCurrentIndex(combo.findData(sid2))
+        requested.assert_called_once_with()
         b.size_transition.complete()
         drain()
         card = b.details_tabs.findChild(RecentRequestCard, 'antigravity_recent_request')
@@ -420,6 +525,17 @@ class AntigravityBubbleDetailsTests(unittest.TestCase):
 
 
 class AntigravityFullFeatureTests(unittest.TestCase):
+    def test_new_published_prices_feed_standard_lookup_and_manual_override(self):
+        for model, expected in [
+            ('Claude Opus 4.5', (5.0, 0.5, 25.0)),
+            ('Claude Haiku 4.5', (1.0, 0.1, 5.0)),
+            ('Gemini 3.1 Pro (High)', (2.0, 0.2, 12.0)),
+            ('gemini-3.1-flash-lite', (0.25, 0.025, 1.50)),
+        ]:
+            with self.subTest(model=model):
+                self.assertEqual(lookup_rate(model), expected)
+                self.assertEqual(lookup_rate(model, {model: [0, 0, 0]}), (0, 0, 0))
+        self.assertIsNone(lookup_rate('gemini-4-argon-internal'))
     def _clean_db(self, stem, ext='.sqlite3', unique=True):
         base = Path(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir())
         name = f'{stem}-{uuid.uuid4().hex}{ext}' if unique else f'{stem}{ext}'
@@ -626,6 +742,9 @@ class AntigravityFullFeatureTests(unittest.TestCase):
                     (sid_ws + '.db', 2, 'r2', now - 600, 'gemini-2.5-pro', 500_000, 0, 0, 50_000, 1.0, 2),
                     (sid_un + '.db', 1, 'r3', yesterday, 'gemini-2.5-flash', 1_000_000, 0, 0, 0, 1.0, 1),
                     (sid_ws + '.db', 3, 'r4', now - 300, 'internal-preview-x', 1000, 0, 0, 500, 1.0, 5),
+                    *((sid_ws + '.db', idx, f'new-{idx}', now-200, model, 100_000, 200_000, 0, 10_000, 1.0, 5)
+                      for idx, model in enumerate(('claude-opus-4-5', 'claude-haiku-4-5',
+                                                   'gemini-3.1-pro', 'gemini-3.1-flash-lite'), 4)),
                 ],
             )
             db.commit()
@@ -637,7 +756,7 @@ class AntigravityFullFeatureTests(unittest.TestCase):
                 snap = project_snapshot(db, base_profile, now)
                 all_projects = snap['ranges']['all']
                 ws_proj = next(p for p in all_projects if p['name'] == 'demo-proj')
-                self.assertGreater(ws_proj['cost'], 3.0)
+                self.assertAlmostEqual(ws_proj['cost'], 4.8)
                 self.assertEqual(ws_proj['pending_tokens'], 1500)
                 self.assertEqual(len(ws_proj['session_usage'][0]['turns']), 2)
                 # Unassigned session contributes to chart_cost days too.
