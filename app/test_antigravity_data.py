@@ -17,7 +17,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QToolButton, QWidget
 
 from antigravity_projects import conversation_metadata, lookup_rate, project_snapshot, workspace_from_uris
-from antigravity_quota import normalize_quota, quota_view
+from antigravity_quota import capsule_export_path, normalize_quota, quota_view, read_exported_quota, snapshot_path
 from antigravity_usage import AntigravityUsage, blob_fields, session_recent_requests, today_breakdown, usage_record
 from compact_bubble import CompactBubble
 import cost_preferences
@@ -127,6 +127,108 @@ class QuotaSnapshotTests(unittest.TestCase):
         windows, caption = quota_view(quota, 'Two windows', 1_790_000_121)
         self.assertTrue(all(w['pending'] and w['remaining'] is None for w in windows))
         self.assertIn('待刷新', caption)
+
+    def test_normalizes_agy_capsule_quota_export(self):
+        now = 1_800_000_010
+        document = {
+            'providers': [
+                {
+                    'name': 'Antigravity (Gemini Models)',
+                    'pill_name': 'Gemini',
+                    'updated_at': 1_800_000_000,
+                    'windows': [
+                        {'label': '5h', 'used_percentage': 100, 'resets_at': 1_800_003_600},
+                        {'label': 'Week', 'used_percentage': 0, 'resets_at': 1_800_007_200},
+                    ],
+                },
+                {
+                    'name': 'Antigravity (Claude)',
+                    'pill_name': 'Claude',
+                    'updated_at': 1_800_000_005,
+                    'windows': [
+                        {'label': '5h', 'used_percentage': 14.9},
+                    ],
+                },
+                {
+                    'name': 'Custom Pool',
+                    'updated_at': 1_800_000_000,
+                    'windows': [
+                        {'label': 'other', 'used_percentage': 150},
+                    ],
+                },
+            ]
+        }
+        quota = normalize_quota(document, now=now)
+        self.assertEqual(quota['observed'], 1_800_000_005)
+        self.assertEqual(list(quota['pools']), ['Gemini Models', 'Claude', 'Custom Pool'])
+        self.assertEqual(
+            quota['pools']['Gemini Models'],
+            [
+                {'name': '5小时', 'remaining': 0.0, 'resetsAt': 1_800_003_600.0, 'group': 'Gemini Models'},
+                {'name': '一周', 'remaining': 100.0, 'resetsAt': 1_800_007_200.0, 'group': 'Gemini Models'},
+            ],
+        )
+        self.assertEqual(
+            quota['pools']['Claude'],
+            [{'name': '5小时', 'remaining': 85.1, 'resetsAt': None, 'group': 'Claude'}],
+        )
+        self.assertEqual(quota['pools']['Custom Pool'][0]['remaining'], None)
+        with self.assertRaises(ValueError):
+            normalize_quota({'providers': 'bad'}, now=now)
+        with self.assertRaises(ValueError):
+            normalize_quota({'providers': [{'name': 'Antigravity (Claude)', 'updated_at': now + 120, 'windows': []}]}, now=now)
+
+    def test_reads_freshest_exported_quota_and_protects_nonempty_pools(self):
+        import json
+        from antigravity_data import AntigravityData
+
+        profile = Path(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()) / f'agy-export-{uuid.uuid4().hex}'
+        legacy_file = snapshot_path(profile)
+        capsule_file = capsule_export_path(profile)
+        self.addCleanup(lambda: (
+            legacy_file.unlink(missing_ok=True),
+            capsule_file.unlink(missing_ok=True),
+            legacy_file.parent.rmdir() if legacy_file.parent.exists() else None,
+            capsule_file.parent.rmdir() if capsule_file.parent.exists() else None,
+            legacy_file.parent.parent.rmdir() if legacy_file.parent.parent.exists() else None,
+            profile.joinpath('.gemini').rmdir() if profile.joinpath('.gemini').exists() else None,
+            profile.rmdir() if profile.exists() else None,
+        ))
+        legacy_file.parent.mkdir(parents=True, exist_ok=True)
+        capsule_file.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        legacy_file.write_text(json.dumps({
+            'version': 1,
+            'updatedAtMs': int((now - 30) * 1000),
+            'groups': [{'displayName': 'Legacy', 'buckets': [{'window': '5h', 'remainingFraction': 0.5}]}],
+        }), encoding='utf-8')
+        capsule_file.write_text(json.dumps({
+            'providers': [{
+                'name': 'Antigravity (Gemini Models)',
+                'pill_name': 'Gemini',
+                'updated_at': int(now - 5),
+                'windows': [{'label': '5h', 'used_percentage': 25, 'resets_at': int(now + 1800)}],
+            }],
+        }), encoding='utf-8')
+        exported = read_exported_quota(profile, now=now)
+        self.assertEqual(list(exported['pools']), ['Gemini Models'])
+        self.assertEqual(exported['pools']['Gemini Models'][0]['remaining'], 75.0)
+
+        # Empty providers must not clobber an existing non-empty query_quota result.
+        legacy_file.unlink()
+        capsule_file.write_text('{"providers": []}', encoding='utf-8')
+        os.utime(capsule_file, (now, now))
+        empty_exported = read_exported_quota(profile, now=now)
+        self.assertEqual(empty_exported['pools'], {})
+
+        worker = AntigravityData(profile / 'idx.sqlite3', profile / 'convs', profile)
+        worker.quota_after = now
+        stale_valid = {'pools': {'Claude': [{'name': '5小时', 'remaining': 90.0, 'resetsAt': None, 'group': 'Claude'}]}, 'observed': now - 20}
+        with patch('antigravity_data.query_quota', return_value=stale_valid), \
+                patch.object(worker.index, 'refresh', return_value={'provider': 'antigravity', 'unavailable': True}), \
+                patch('antigravity_data.fetch_user_plan', return_value=None):
+            worker.run()
+        self.assertEqual(worker.quota, stale_valid)
 
 
 class UsageBreakdownAndRecentRequestsTests(unittest.TestCase):

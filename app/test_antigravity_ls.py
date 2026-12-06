@@ -167,6 +167,12 @@ class LanguageServerTests(unittest.TestCase):
             return next(i for i in connection_diagnostics(self.profile, now=1000, **kwargs)['items'] if i['key'] == 'quota')
 
         self.assertEqual(quota_item()['state'], 'unavailable')
+        capsule_export = self.profile / '.gemini' / 'config' / 'agy-capsule' / 'quota-export.json'
+        capsule_export.parent.mkdir(parents=True, exist_ok=True)
+        self.write(capsule_export, {'providers': []})
+        self.assertEqual(quota_item()['state'], 'degraded')
+        self.assertIn('外部额度导出', quota_item()['summary'])
+        capsule_export.unlink()
         self.write(self.daemon / 'hub_live.json', dict(pid=4, csrfToken='local', httpPort=1001))
         with patch.object(ls.psutil, 'pid_exists', return_value=True):
             self.assertEqual(quota_item()['state'], 'degraded')

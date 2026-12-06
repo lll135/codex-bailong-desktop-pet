@@ -105,6 +105,7 @@ def connection_diagnostics(profile, *, bridge=None, quota=None, snapshot=None,
                            enabled=False, presence=None, now=None):
     import time
     from antigravity_ls import discover_live_hub
+    from antigravity_quota import export_paths
     from antigravity_sidecar import endpoint as sidecar_endpoint, installed_token
     profile = Path(profile)
     now = time.time() if now is None else now
@@ -159,6 +160,8 @@ def connection_diagnostics(profile, *, bridge=None, quota=None, snapshot=None,
         quota_state, quota_summary = 'degraded', 'Sidecar 已启动，等待读取额度'
     elif token is not None:
         quota_state, quota_summary = 'degraded', '额度桥接已安装，等待 Antigravity 加载'
+    elif any(path.is_file() for path in export_paths(profile)):
+        quota_state, quota_summary = 'degraded', '检测到外部额度导出，等待刷新'
     else:
         quota_state, quota_summary = 'unavailable', '未发现额度桥接或运行中的语言服务'
     plan = ((snapshot or {}).get('user_status') or {}).get('plan_name')

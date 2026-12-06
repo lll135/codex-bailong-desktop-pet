@@ -8,7 +8,7 @@ from PySide6.QtCore import QThread
 from antigravity_usage import AntigravityUsage
 from antigravity_ls import (fetch_user_plan, get_cascade_model_config_data,
                             get_cascade_trajectory_generator_metadata, retrieve_user_quota_summary)
-from antigravity_quota import normalize_quota,read_quota,snapshot_path
+from antigravity_quota import normalize_quota, read_exported_quota, read_quota, snapshot_path
 from antigravity_sidecar import request
 
 
@@ -113,8 +113,8 @@ class AntigravityData(QThread):
         project_range = self.project_range
         self.quota = query_quota(self.profile, self.quota_after)
         if not self.quota or self.quota['observed'] < self.quota_after:
-            exported = read_quota(snapshot_path(self.profile))
-            if exported and (not self.quota or exported['observed'] > self.quota['observed']):
+            exported = read_exported_quota(self.profile)
+            if exported and (not self.quota or (exported['pools'] and exported['observed'] > self.quota['observed'])):
                 self.quota = exported
         try:
             self.snapshot = self.index.refresh(
